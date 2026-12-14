@@ -36,7 +36,7 @@
     import { AnimatePresence, MotionButton, MotionSpan } from '@humanspeak/svelte-motion'
     import CheckIcon from '@lucide/svelte/icons/check'
     import CopyIcon from '@lucide/svelte/icons/copy'
-    import { onDestroy, onMount } from 'svelte'
+    import { onDestroy, untrack } from 'svelte'
 
     interface CodeSamplePayload {
         /** The raw code text. Used for the copy button and as the plain-text
@@ -89,9 +89,12 @@
          *  samples up to 3 (so 1 sample = 1 col, 4 samples = still 3 cols
          *  wrapping). Pass an integer to force a specific column count. */
         columns?: number | 'auto'
-        /** Lazy sample preload strategy. `idle` fetches after hydration so
-         *  code drawers are warm without blocking the initial page. Eager
-         *  samples are unaffected. */
+        /** Lazy sample load strategy once mounted. `'idle'` defers fetching
+         *  until browser idle so standalone grids don't block hydration;
+         *  `false` loads immediately on mount (pair with a lazy-mounted host
+         *  like `ExampleV2`'s code drawer so chunks stay unloaded until opened
+         *  and never hang on the loading placeholder). Eager samples are
+         *  unaffected. */
         preload?: 'idle' | false
     }
 
@@ -110,7 +113,6 @@
     let loadingById = $state<Record<string, boolean>>({})
     let errorById = $state<Record<string, boolean>>({})
     const pendingById = new Map<string, Promise<CodeSamplePayload | null>>()
-    const cancelPreloads: Array<() => void> = []
 
     const showCopyFeedback = (sampleId: string) => {
         copiedId = sampleId
@@ -162,7 +164,7 @@
         return next
     }
 
-    const scheduleIdlePreload = (sample: LazyCodeSample) => {
+    const scheduleIdlePreload = (sample: LazyCodeSample, cancelers: Array<() => void>) => {
         const runtime = globalThis as IdleRuntime
 
         const run = () => {
@@ -171,38 +173,68 @@
 
         if (runtime.requestIdleCallback && runtime.cancelIdleCallback) {
             const id = runtime.requestIdleCallback(run)
-            cancelPreloads.push(() => runtime.cancelIdleCallback?.(id))
+            cancelers.push(() => runtime.cancelIdleCallback?.(id))
             return
         }
 
         const id = globalThis.setTimeout(run, 250)
-        cancelPreloads.push(() => globalThis.clearTimeout(id))
+        cancelers.push(() => globalThis.clearTimeout(id))
+    }
+
+    const retrySample = (sample: CodeSample) => {
+        if (!isLazySample(sample)) return
+        errorById = { ...errorById, [sample.id]: false }
+        void loadSample(sample)
     }
 
     const copy = async (sample: CodeSample) => {
         const payload = await loadSample(sample)
         if (!payload) return
+        if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return
 
-        showCopyFeedback(sample.id)
-        if (typeof navigator === 'undefined' || !navigator.clipboard) return
         try {
             await navigator.clipboard.writeText(payload.code)
+            showCopyFeedback(sample.id)
         } catch {
             /* clipboard blocked — fail quiet, the user can select + copy */
         }
     }
 
-    onMount(() => {
-        for (const sample of samples) {
-            if (!isLazySample(sample)) continue
-            const samplePreload = sample.preload ?? preload
-            if (samplePreload === 'idle') scheduleIdlePreload(sample)
+    // Load lazy samples on mount (and whenever `samples` changes). `'idle'`
+    // schedules on browser idle; `false` loads immediately once mounted so
+    // `preload={false}` never hangs indefinitely on the loading placeholder.
+    $effect(() => {
+        const currentSamples = samples
+        const defaultPreload = preload
+        const cancelers: Array<() => void> = []
+
+        untrack(() => {
+            for (const sample of currentSamples) {
+                if (!isLazySample(sample)) continue
+                if (
+                    loadedById[sample.id] ||
+                    loadingById[sample.id] ||
+                    errorById[sample.id] ||
+                    pendingById.has(sample.id)
+                ) {
+                    continue
+                }
+                const samplePreload = sample.preload ?? defaultPreload
+                if (samplePreload === 'idle') {
+                    scheduleIdlePreload(sample, cancelers)
+                } else {
+                    void loadSample(sample)
+                }
+            }
+        })
+
+        return () => {
+            for (const cancel of cancelers) cancel()
         }
     })
 
     onDestroy(() => {
         if (copyResetTimer) clearTimeout(copyResetTimer)
-        for (const cancel of cancelPreloads) cancel()
     })
 
     const copyPress = { scale: 0.96 }
@@ -282,7 +314,14 @@
                 {:else if hasError}
                     <div class="dk-coderef-placeholder">
                         <strong>failed to load code</strong>
-                        <span>try reopening the panel</span>
+                        <span>could not fetch the highlighted snippet</span>
+                        <button
+                            type="button"
+                            class="dk-coderef-retry"
+                            onclick={() => retrySample(sample)}
+                        >
+                            retry
+                        </button>
                     </div>
                 {:else}
                     <div class="dk-coderef-placeholder">
@@ -465,6 +504,26 @@
     }
     .dk-coderef-placeholder span {
         font-size: 11px;
+    }
+    .dk-coderef-retry {
+        justify-self: center;
+        margin-top: 6px;
+        padding: 4px 10px;
+        border: 1px solid var(--brut-rule);
+        background: var(--brut-bg);
+        color: var(--brut-ink-2);
+        font-family: inherit;
+        font-size: 10.5px;
+        line-height: 1.2;
+        text-transform: lowercase;
+        cursor: pointer;
+        transition:
+            color 0.15s,
+            border-color 0.15s;
+    }
+    .dk-coderef-retry:hover {
+        color: var(--brut-accent);
+        border-color: var(--brut-accent);
     }
 
     /* Light/dark switching for shiki-rendered samples. Prose.css scopes

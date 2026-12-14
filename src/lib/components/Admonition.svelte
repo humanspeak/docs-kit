@@ -3,8 +3,12 @@
   Admonition callout box for docs: info, note, warning, error, success variants.
 -->
 <script lang="ts">
+    import CircleCheck from '@lucide/svelte/icons/circle-check'
+    import CircleX from '@lucide/svelte/icons/circle-x'
+    import Info from '@lucide/svelte/icons/info'
+    import StickyNote from '@lucide/svelte/icons/sticky-note'
+    import TriangleAlert from '@lucide/svelte/icons/triangle-alert'
     import type { Snippet } from 'svelte'
-    import { CircleX, TriangleAlert, CircleCheck, StickyNote, Info } from '@lucide/svelte'
 
     type Props = {
         type?: 'info' | 'note' | 'warning' | 'error' | 'success'
