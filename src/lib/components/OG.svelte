@@ -7,7 +7,8 @@
         config,
         title,
         description,
-        features
+        features,
+        editionLabel = 'DOCS · EDITION'
     }: {
         type: 'og' | 'twitter'
         url: string
@@ -15,6 +16,7 @@
         title?: string
         description?: string
         features?: string[]
+        editionLabel?: string
     } = $props()
 
     const dimensions = {
@@ -67,7 +69,7 @@
             >
                 <span>{figureLabel}</span>
                 <span style="color: #ededed;">{sheetLabel}</span>
-                <span>SPRING · 2026</span>
+                <span>{editionLabel}</span>
             </div>
         </div>
 

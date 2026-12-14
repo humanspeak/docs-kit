@@ -1,4 +1,5 @@
 import fs from 'fs/promises'
+import { fileURLToPath } from 'node:url'
 import path from 'path'
 
 import { normalizeDimensionsForSatori } from '@humanspeak/svelte-satori-fix'
@@ -36,6 +37,7 @@ interface CardTask {
     title: string
     description: string
     features: string[]
+    outDir: string
     filename: string
 }
 
@@ -63,30 +65,52 @@ export interface GenerateSocialCardsOptions {
     extraPages?: PageSeoData[]
 }
 
+// ---------- escaping & slug validation ----------
+
+const OG_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/i
+
+/**
+ * Escapes HTML special characters before interpolating untrusted or user-supplied
+ * text into the Satori HTML card template.
+ */
+export function escapeCardHtml(value: string): string {
+    return value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+}
+
+/**
+ * Validates that an `ogSlug` is a safe single-segment identifier without path
+ * separators or traversal sequences.
+ */
+export function assertValidOgSlug(slug: string): void {
+    if (!OG_SLUG_PATTERN.test(slug)) {
+        throw new Error(
+            `[docs-kit:social-cards] Invalid ogSlug "${slug}": must match /^[a-z0-9]+(?:-[a-z0-9]+)*$/i`
+        )
+    }
+}
+
 // ---------- HTML template (mirrors OG.svelte output) ----------
 
-function buildOgHtml(opts: {
+export function buildOgHtml(opts: {
     type: CardType
     title: string
     description: string
     features: string[]
     npmPackage: string
     humanspeakSvgDataUri: string
-    svelteSvgDataUri: string
 }): string {
-    const {
-        type,
-        title,
-        description,
-        features,
-        npmPackage,
-        humanspeakSvgDataUri,
-        svelteSvgDataUri
-    } = opts
+    const { type, title, description, features, npmPackage, humanspeakSvgDataUri } = opts
     const dims = CARD_DIMENSIONS[type]
     const titleFontSize = type === 'og' ? '86px' : '78px'
     const displayFeatures = features.slice(0, 4)
-    const displayTitle = title.toLowerCase()
+    const safePackage = escapeCardHtml(npmPackage)
+    const safeTitle = escapeCardHtml(title.toLowerCase())
+    const safeDescription = escapeCardHtml(description)
     const figureLabel = type === 'og' ? 'FIG-001 / SOCIAL' : 'FIG-002 / SOCIAL'
     const sheetLabel = type === 'og' ? 'SHEET 01 / 01' : 'SHEET 02 / 02'
     const featureCells = displayFeatures
@@ -101,7 +125,7 @@ function buildOgHtml(opts: {
                             i % 2 === 0 ? '#54dbbc' : '#5a635f'
                         }; background-color: ${i % 2 === 0 ? '#54dbbc' : 'transparent'};"></span>
                     </div>
-                    <div style="color: #ededed; font-size: 17px; line-height: 1.2; font-weight: 800; letter-spacing: 0; font-family: 'lato-extrabold';">${feature}</div>
+                    <div style="color: #ededed; font-size: 17px; line-height: 1.2; font-weight: 800; letter-spacing: 0; font-family: 'lato-extrabold';">${escapeCardHtml(feature)}</div>
                 </div>`
         )
         .join('')
@@ -117,7 +141,7 @@ function buildOgHtml(opts: {
         <div style="display: flex; align-items: flex-start; justify-content: space-between; width: 100%;">
             <div style="display: flex; align-items: center; gap: 10px; border: 1px solid #1c2422; background-color: #0d1110; padding: 8px 15px; color: #9aa39f; font-size: 13px; line-height: 1; font-weight: 800; text-transform: uppercase; white-space: nowrap; font-family: 'lato-extrabold';">
                 <span style="display: flex; width: 8px; height: 8px; background-color: #54dbbc;"></span>
-                <span>${npmPackage}</span>
+                <span>${safePackage}</span>
             </div>
             <div style="display: flex; flex-direction: column; align-items: flex-end; color: #5a635f; font-size: 11px; line-height: 1.8; font-weight: 800; text-align: right; text-transform: uppercase; font-family: 'lato-extrabold';">
                 <span>${figureLabel}</span>
@@ -125,8 +149,8 @@ function buildOgHtml(opts: {
                 <span>SPRING · 2026</span>
             </div>
         </div>
-        <h1 style="display: block; max-width: 820px; margin: auto 0 0; color: #ededed; font-size: ${titleFontSize}; line-height: 0.88; font-weight: 800; letter-spacing: 0; text-transform: lowercase; font-family: 'lato-extrabold';">${displayTitle}</h1>
-        <p style="display: block; margin: 18px 0 26px; color: #9aa39f; font-size: 24px; line-height: 1.25; font-weight: 700; letter-spacing: 0; font-family: 'lato';">${description}</p>
+        <h1 style="display: block; max-width: 820px; margin: auto 0 0; color: #ededed; font-size: ${titleFontSize}; line-height: 0.88; font-weight: 800; letter-spacing: 0; text-transform: lowercase; font-family: 'lato-extrabold';">${safeTitle}</h1>
+        <p style="display: block; margin: 18px 0 26px; color: #9aa39f; font-size: 24px; line-height: 1.25; font-weight: 700; letter-spacing: 0; font-family: 'lato';">${safeDescription}</p>
         <div style="display: flex; width: 100%; border: 1px solid #1c2422;">
             ${featureCells}
         </div>
@@ -200,10 +224,16 @@ async function generateCard(
     task: CardTask,
     fonts: Font[],
     npmPackage: string,
-    humanspeakSvgDataUri: string,
-    svelteSvgDataUri: string,
-    outDir: string
+    humanspeakSvgDataUri: string
 ): Promise<void> {
+    const resolvedOutDir = path.resolve(task.outDir)
+    const resolvedTarget = path.resolve(resolvedOutDir, task.filename)
+    if (!resolvedTarget.startsWith(resolvedOutDir + path.sep)) {
+        throw new Error(
+            `[docs-kit:social-cards] Refusing to write card outside output directory: "${task.filename}"`
+        )
+    }
+
     const dims = CARD_DIMENSIONS[task.type]
 
     const html = buildOgHtml({
@@ -212,8 +242,7 @@ async function generateCard(
         description: task.description,
         features: task.features,
         npmPackage,
-        humanspeakSvgDataUri,
-        svelteSvgDataUri
+        humanspeakSvgDataUri
     })
 
     const element = normalizeDimensionsForSatori(toReactNode(html))
@@ -227,35 +256,131 @@ async function generateCard(
     const image = resvg.render()
     const png = image.asPng()
 
-    await fs.writeFile(path.join(outDir, task.filename), png)
+    await fs.writeFile(resolvedTarget, png)
 }
 
 // ---------- discover blog posts ----------
 
+function unquoteYamlValue(raw: string): string {
+    const trimmed = raw.trim()
+    if (trimmed.length >= 2) {
+        if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+            return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+        }
+        if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+            return trimmed.slice(1, -1).replace(/''/g, "'")
+        }
+    }
+    return trimmed
+}
+
+/**
+ * Lightweight YAML frontmatter parser used when optional `gray-matter` is not
+ * installed. Handles scalar `key: value`, inline arrays (`[a, b]`), and block
+ * lists (`- item`).
+ */
+function parseSimpleFrontmatter(content: string): Record<string, unknown> {
+    const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)
+    if (!match) return {}
+
+    const data: Record<string, unknown> = {}
+    const lines = match[1].split(/\r?\n/)
+    let currentListKey: string | null = null
+
+    for (const line of lines) {
+        if (!line.trim() || line.trimStart().startsWith('#')) continue
+
+        const listMatch = line.match(/^\s+-\s+(.*)$/)
+        if (listMatch && currentListKey) {
+            const list = Array.isArray(data[currentListKey])
+                ? (data[currentListKey] as string[])
+                : []
+            list.push(unquoteYamlValue(listMatch[1]))
+            data[currentListKey] = list
+            continue
+        }
+
+        currentListKey = null
+        const kvMatch = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/)
+        if (!kvMatch) {
+            throw new Error(`Malformed frontmatter line: ${line.trim()}`)
+        }
+
+        const [, key, rawValue] = kvMatch
+        const trimmed = rawValue.trim()
+
+        if (trimmed === '') {
+            currentListKey = key
+            data[key] = []
+        } else if (trimmed.startsWith('[')) {
+            if (!trimmed.endsWith(']')) {
+                throw new Error(`Unclosed inline array in frontmatter for "${key}"`)
+            }
+            const inner = trimmed.slice(1, -1).trim()
+            data[key] = inner ? inner.split(',').map((item) => unquoteYamlValue(item)) : []
+        } else {
+            data[key] = unquoteYamlValue(trimmed)
+        }
+    }
+
+    return data
+}
+
+async function loadFrontmatterParser(): Promise<(content: string) => Record<string, unknown>> {
+    try {
+        // Dynamic import — gray-matter is optional (only needed for complex YAML frontmatter)
+        // @ts-ignore gray-matter may not be installed
+        const matter = (await import('gray-matter')).default
+        return (content: string) => matter(content).data as Record<string, unknown>
+    } catch {
+        console.warn(
+            '[docs-kit:social-cards] Optional dependency "gray-matter" not found; using built-in frontmatter parser for blogContentDir.'
+        )
+        return parseSimpleFrontmatter
+    }
+}
+
 async function discoverBlogPosts(blogContentDir: string): Promise<PageSeoData[]> {
     const pages: PageSeoData[] = []
 
+    let entries
     try {
-        const entries = await fs.readdir(blogContentDir, { withFileTypes: true })
-        // Dynamic import — gray-matter is optional (only needed for raw .md blog posts)
-        // @ts-ignore gray-matter may not be installed
-        const matter = (await import('gray-matter')).default
+        entries = await fs.readdir(blogContentDir, { withFileTypes: true })
+    } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code
+        if (code !== 'ENOENT') {
+            console.warn(
+                `[docs-kit:social-cards] Failed to read blogContentDir "${blogContentDir}":`,
+                err instanceof Error ? err.message : err
+            )
+        }
+        return pages
+    }
 
-        for (const entry of entries) {
-            if (!entry.isFile() || !entry.name.endsWith('.md')) continue
-            const slug = entry.name.replace(/\.md$/, '')
-            const content = await fs.readFile(path.join(blogContentDir, entry.name), 'utf-8')
-            const { data } = matter(content)
+    const parseFrontmatter = await loadFrontmatterParser()
+
+    for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+        const slug = entry.name.replace(/\.md$/, '')
+        const filePath = path.join(blogContentDir, entry.name)
+        try {
+            const content = await fs.readFile(filePath, 'utf-8')
+            const data = parseFrontmatter(content)
+            const ogSlug = String(data.ogSlug ?? `blog-${slug}`)
+            assertValidOgSlug(ogSlug)
 
             pages.push({
-                ogSlug: data.ogSlug ?? `blog-${slug}`,
-                ogTitle: data.title ?? slug,
-                ogTagline: data.description ?? '',
+                ogSlug,
+                ogTitle: String(data.title ?? slug),
+                ogTagline: String(data.description ?? ''),
                 ogFeatures: Array.isArray(data.tags) ? data.tags.slice(0, 4).map(String) : []
             })
+        } catch (err) {
+            console.warn(
+                `[docs-kit:social-cards] Skipping blog post "${filePath}":`,
+                err instanceof Error ? err.message : err
+            )
         }
-    } catch {
-        // Directory doesn't exist or can't be read — skip silently
     }
 
     return pages
@@ -265,14 +390,14 @@ async function discoverBlogPosts(blogContentDir: string): Promise<PageSeoData[]>
 
 /** Resolve the fonts directory bundled with @humanspeak/docs-kit */
 function resolvePackageFontsDir(): string {
-    const thisFile = new URL(import.meta.url).pathname
+    const thisFile = fileURLToPath(import.meta.url)
     // In dist: dist/scripts/generate-social-cards.js → dist/fonts/
     return path.join(path.dirname(thisFile), '..', 'fonts')
 }
 
 /** Resolve the SVG assets directory bundled with @humanspeak/docs-kit */
 function resolvePackageSvgDir(): string {
-    const thisFile = new URL(import.meta.url).pathname
+    const thisFile = fileURLToPath(import.meta.url)
     return path.join(path.dirname(thisFile), '..', 'assets', 'svg')
 }
 
@@ -304,12 +429,8 @@ export async function generateSocialCards(options: GenerateSocialCardsOptions) {
 
     // Load SVGs as data URIs for satori image embedding
     const svgDir = resolvePackageSvgDir()
-    const [humanspeakSvg, svelteSvg] = await Promise.all([
-        fs.readFile(path.join(svgDir, 'humanspeak-dark.svg')),
-        fs.readFile(path.join(svgDir, 'svelte-logo.svg'))
-    ])
+    const humanspeakSvg = await fs.readFile(path.join(svgDir, 'humanspeak-dark.svg'))
     const humanspeakSvgDataUri = `data:image/svg+xml;base64,${humanspeakSvg.toString('base64')}`
-    const svelteSvgDataUri = `data:image/svg+xml;base64,${svelteSvg.toString('base64')}`
 
     // Discover pages with SEO data
     const routesDir = path.join(rootDir, 'src/routes')
@@ -326,7 +447,8 @@ export async function generateSocialCards(options: GenerateSocialCardsOptions) {
 
     // Build task list
     const tasks: CardTask[] = []
-    const socialCardsDir = path.join(rootDir, 'static/social-cards')
+    const staticDir = path.join(rootDir, 'static')
+    const socialCardsDir = path.join(staticDir, 'social-cards')
 
     // Default images (written to static/ root, not social-cards/)
     for (const type of ['og', 'twitter'] as CardType[]) {
@@ -335,18 +457,21 @@ export async function generateSocialCards(options: GenerateSocialCardsOptions) {
             title: defaultTitle,
             description: defaultDescription,
             features: defaultFeatures,
-            filename: `../${type}-default.png`
+            outDir: staticDir,
+            filename: `${type}-default.png`
         })
     }
 
     // Per-page images
     for (const page of allPages) {
+        assertValidOgSlug(page.ogSlug)
         for (const type of ['og', 'twitter'] as CardType[]) {
             tasks.push({
                 type,
                 title: page.ogTitle,
                 description: page.ogTagline,
                 features: page.ogFeatures,
+                outDir: socialCardsDir,
                 filename: `${type}-${page.ogSlug}.png`
             })
         }
@@ -362,14 +487,7 @@ export async function generateSocialCards(options: GenerateSocialCardsOptions) {
         const batch = tasks.slice(i, i + CONCURRENCY)
         await Promise.all(
             batch.map(async (task) => {
-                await generateCard(
-                    task,
-                    fonts,
-                    npmPackage,
-                    humanspeakSvgDataUri,
-                    svelteSvgDataUri,
-                    socialCardsDir
-                )
+                await generateCard(task, fonts, npmPackage, humanspeakSvgDataUri)
                 completed++
                 console.log(`  [${completed}/${tasks.length}] ${task.type}: ${task.title}`)
             })

@@ -24,13 +24,19 @@
 -->
 <script lang="ts">
     import type { BlogPostMeta } from '../types/blog.js'
-    import { filterByTag, getAllTags } from '../utils/blog.js'
+    import { filterByTag, formatBlogDate, getAllTags } from '../utils/blog.js'
 
     interface Props {
         /** Posts to render, newest-first. */
         posts: BlogPostMeta[]
         /** Base path for post links. Default `/blog`. */
         basePath?: string
+        /** Hero subtitle copy. */
+        subtitle?: string
+        /** Masthead topics line. Defaults to the top 3 tags from `posts`. */
+        topics?: string
+        /** Masthead kicker line above the hero heading. */
+        kicker?: string
         /** Big-type footer link. Default: links back to the docs index. */
         footerCta?: { prefix: string; accent: string; href: string; hint?: string }
     }
@@ -38,30 +44,29 @@
     const {
         posts,
         basePath = '/blog',
+        subtitle = 'Release notes, architecture deep dives, and practical guides.',
+        topics,
+        kicker = '// notes from the field',
         footerCta = {
             prefix: 'read the ',
             accent: 'docs',
             href: '/docs',
-            hint: 'every defense, every renderer'
+            hint: 'guides & api reference'
         }
     }: Props = $props()
 
     let activeTag: string | null = $state(null)
     const allTags = $derived(getAllTags(posts))
     const visible = $derived(activeTag ? filterByTag(posts, activeTag) : posts)
+    const resolvedTopics = $derived(
+        topics ?? (allTags.length > 0 ? allTags.slice(0, 3).join(' · ') : 'guides · architecture · releases')
+    )
 
     const toggleTag = (tag: string) => {
         activeTag = activeTag === tag ? null : tag
     }
 
     const pad2 = (n: number) => String(n).padStart(2, '0')
-
-    const formatDate = (iso: string) =>
-        new Date(iso).toLocaleDateString('en-US', {
-            year: 'numeric',
-            month: 'short',
-            day: 'numeric'
-        })
 
     const COORD_MARKERS = Array.from({ length: 12 }, (_, i) => i)
 </script>
@@ -82,17 +87,14 @@
             <div><span class="k">format</span> · <span class="v">long-form</span></div>
             <div><span class="k">cadence</span> · <span class="v">irregular</span></div>
             <hr />
-            <div><span class="k">topics</span> · <span class="v accent">agents · streaming · xss</span></div>
+            <div><span class="k">topics</span> · <span class="v accent">{resolvedTopics}</span></div>
         </aside>
         <div class="hero-body">
-            <div class="k">// notes from the field</div>
+            <div class="k">{kicker}</div>
             <h1>
                 <span>blog</span><span class="end">.</span>
             </h1>
-            <p class="sub">
-                Long-form notes on rendering streaming AI agent output safely — security,
-                sanitization, performance, and the patterns that hold up in production.
-            </p>
+            <p class="sub">{subtitle}</p>
         </div>
         <div class="corner bl">FIG-001</div>
         <div class="corner br">SHEET 01 / 02</div>
@@ -140,7 +142,7 @@
                         <div class="id">№ {pad2(i + 1)} / {pad2(visible.length)}</div>
                         <div class="body">
                             <div class="meta-row">
-                                <time datetime={post.date}>{formatDate(post.date)}</time>
+                                <time datetime={post.date}>{formatBlogDate(post.date, 'short')}</time>
                                 <span aria-hidden="true">·</span>
                                 <span>{post.readingTime} min</span>
                                 <span aria-hidden="true">·</span>

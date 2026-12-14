@@ -134,6 +134,9 @@ export function socialCardsPlugin(userOptions: SocialCardsOptions): Plugin {
                 rootDir,
                 blogContentDir: userOptions.blogContentDir,
                 extraPages: userOptions.extraPages
+            }).catch((err) => {
+                generationPromises.delete(generationKey)
+                throw err
             })
             generationPromises.set(generationKey, generationPromise)
         }

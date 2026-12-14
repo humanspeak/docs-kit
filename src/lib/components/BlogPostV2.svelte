@@ -27,9 +27,11 @@
 -->
 <script lang="ts">
     import type { Snippet } from 'svelte'
+    import { enhanceCodeBlocks } from '../actions/enhanceCodeBlocks.js'
     import type { DocsKitConfig } from '../config.js'
     import { getSeoContext } from '../contexts/seo.js'
     import type { BlogPostMeta } from '../types/blog.js'
+    import { formatBlogDate } from '../utils/blog.js'
     import BlogArticleJsonLd from './BlogArticleJsonLd.svelte'
 
     interface Props {
@@ -50,22 +52,31 @@
     // change.
     const applySeo = () => {
         if (!seo) return
+        const normalizedBasePath = basePath.replace(/\/+$/, '')
         seo.title = `${post.title} | ${config.name}`
         seo.description = post.description
         seo.h1 = undefined
         seo.ogSlug = post.ogSlug ?? `blog-${post.slug}`
         seo.ogTitle = post.title
+        seo.ogType = 'article'
+        seo.markdownHref = `${normalizedBasePath}/${post.slug}.md`
     }
     applySeo()
-    $effect(applySeo)
+    $effect(() => {
+        applySeo()
+        return () => {
+            if (!seo) return
+            seo.title = undefined
+            seo.description = undefined
+            seo.h1 = undefined
+            seo.ogSlug = undefined
+            seo.ogTitle = undefined
+            seo.ogType = undefined
+            seo.markdownHref = undefined
+        }
+    })
 
-    const formattedDate = $derived(
-        new Date(post.date).toLocaleDateString('en-US', {
-            year: 'numeric',
-            month: 'long',
-            day: 'numeric'
-        })
-    )
+    const formattedDate = $derived(formatBlogDate(post.date, 'long'))
 
     const COORD_MARKERS = Array.from({ length: 12 }, (_, i) => i)
 </script>
@@ -106,7 +117,7 @@
     </header>
 
     <!-- ── Prose body ───────────────────────────────────────────── -->
-    <article class="brut-post-body">
+    <article class="brut-post-body" use:enhanceCodeBlocks>
         {@render children()}
     </article>
 
