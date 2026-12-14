@@ -53,13 +53,15 @@
         competitors,
         ours,
         introHtml,
-        getStartedHref = '/docs',
+        getStartedHref,
         examplesHref = '/examples',
         footerCta,
         emitJsonLd = true,
         ogFeatures = ['Feature Matrices', 'Pros & Cons', 'Migration Guides', 'Honest Verdicts'],
         framework = 'svelte 5'
     }: Props = $props()
+
+    const resolvedGetStartedHref = $derived(getStartedHref ?? ours.docsBaseHref ?? '/docs')
 
     const pad2 = (n: number) => String(n).padStart(2, '0')
 
@@ -139,7 +141,7 @@
     const footerBig = $derived({
         prefix: footerCta?.label?.prefix ?? defaultFooterLabel.prefix,
         accent: footerCta?.label?.accent ?? defaultFooterLabel.accent,
-        href: footerCta?.href ?? getStartedHref,
+        href: footerCta?.href ?? resolvedGetStartedHref,
         hint: footerCta?.hint ?? 'install in 30 seconds'
     })
 
@@ -160,7 +162,7 @@
         title: { accent: 'compare', end: '.' },
         subHtml: introHtml ?? defaultIntro,
         ctas: [
-            { label: 'get started ↗', href: getStartedHref, primary: true },
+            { label: 'get started ↗', href: resolvedGetStartedHref, primary: true },
             { label: 'examples', href: examplesHref }
         ]
     })

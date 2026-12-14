@@ -66,13 +66,15 @@
         competitor,
         others,
         ours,
-        getStartedHref = '/docs',
+        getStartedHref,
         examplesHref = '/examples',
         examplesLabel = 'examples',
         footerCta,
         emitJsonLd = true,
         ogFeatures = ['Feature Comparison', 'Pros & Cons', 'Migration Guide', 'Honest Verdict']
     }: Props = $props()
+
+    const resolvedGetStartedHref = $derived(getStartedHref ?? ours.docsBaseHref ?? '/docs')
 
     const seo = getSeoContext()
     // Apply SEO metadata. Synchronous call is what SSR sees — $effect is
@@ -154,7 +156,7 @@
     const footerLabel = $derived(
         footerCta?.label ?? { prefix: 'try ', accent: ours.name.toLowerCase() }
     )
-    const footerHref = $derived(footerCta?.href ?? getStartedHref)
+    const footerHref = $derived(footerCta?.href ?? resolvedGetStartedHref)
     const footerHint = $derived(footerCta?.hint ?? 'install in 30 seconds')
     const oursLower = $derived(ours.name.toLowerCase())
 </script>
@@ -222,7 +224,7 @@
             </h1>
             <p class="sub">{competitor.tagline}</p>
             <div class="cta-row">
-                <a class="pri" href={getStartedHref}>get started ↗</a>
+                <a class="pri" href={resolvedGetStartedHref}>get started ↗</a>
                 <a href={examplesHref}>{examplesLabel}</a>
                 <a href="/compare">all comparisons</a>
             </div>

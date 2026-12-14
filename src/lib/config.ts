@@ -42,4 +42,6 @@ export interface DocsKitConfig {
     softwareRequirements?: string
     /** Programming languages for JSON-LD */
     programmingLanguages?: string[]
+    /** Default docs landing route, e.g. '/docs' or '/docs/getting-started'. */
+    docsBaseHref?: string
 }

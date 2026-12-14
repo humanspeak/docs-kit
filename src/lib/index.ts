@@ -21,7 +21,9 @@ export { default as DocsLayoutV2 } from './components/DocsLayoutV2.svelte'
 export { default as DocSlugStrip } from './components/DocSlugStrip.svelte'
 export { default as EmbeddedExampleV2 } from './components/EmbeddedExampleV2.svelte'
 export { default as Example } from './components/Example.svelte'
+export { default as ExampleDocLinkV2 } from './components/ExampleDocLinkV2.svelte'
 export { default as ExampleLayoutV2 } from './components/ExampleLayoutV2.svelte'
+export { default as ExamplePagerV2 } from './components/ExamplePagerV2.svelte'
 export { default as ExampleV2 } from './components/ExampleV2.svelte'
 export { default as Footer } from './components/Footer.svelte'
 export { default as FooterV2 } from './components/FooterV2.svelte'
@@ -44,8 +46,14 @@ export { default as ThemeToggleV2 } from './components/ThemeToggleV2.svelte'
 export { default as GitHubIcon } from './components/icons/GitHubIcon.svelte'
 export { default as NpmIcon } from './components/icons/NpmIcon.svelte'
 
-// Nav types
-export type { NavItem, NavSection } from './types/nav.js'
+// Nav types & helpers
+export {
+    deriveDocsPagerItems,
+    normalizeDocPath,
+    type NavItem,
+    type NavLink,
+    type NavSection
+} from './types/nav.js'
 
 // ExampleV2 page helpers
 export {
@@ -70,6 +78,7 @@ export {
 } from './utils/compare-load.js'
 export { fetchOtherProjects } from './utils/fetchOtherProjects.js'
 export { extractHeadings, type TocHeading } from './utils/headings.js'
+export { createHumanspeakOrg, escapeHtml, serializeJsonLd } from './utils/json-ld.js'
 export { keepsCase } from './utils/keep-case.js'
 export { getDocsTitleByPath, isActivePath } from './utils/nav.js'
 export { cn } from './utils/shadcn.js'
