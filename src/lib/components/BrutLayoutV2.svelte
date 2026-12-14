@@ -17,7 +17,7 @@
 <script lang="ts">
     import { afterNavigate } from '$app/navigation'
     import { page } from '$app/state'
-    import type { Snippet } from 'svelte'
+    import { onDestroy, type Snippet } from 'svelte'
     import type { DocsKitConfig } from '../config.js'
     import { getBreadcrumbContext, type Breadcrumb } from '../contexts/breadcrumb.js'
 
@@ -59,6 +59,11 @@
 
     applyBreadcrumbs(page.url.pathname)
     afterNavigate(() => applyBreadcrumbs(page.url.pathname))
+
+    onDestroy(() => {
+        if (!breadcrumbContext || !breadcrumbResolver) return
+        breadcrumbContext.breadcrumbs = []
+    })
 </script>
 
 <div class="brut-wrap flex min-h-svh flex-col">

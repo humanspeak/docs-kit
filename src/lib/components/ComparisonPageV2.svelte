@@ -39,6 +39,7 @@
 <script lang="ts">
     import type { Competitor, ComparisonOurs, CompareFooterCta } from '../types/compare.js'
     import { getSeoContext } from '../contexts/seo.js'
+    import { createHumanspeakOrg, serializeJsonLd } from '../utils/json-ld.js'
 
     interface Props {
         competitor: Competitor
@@ -88,26 +89,41 @@
         seo.ogTagline = competitor.tagline
         seo.ogFeatures = ogFeatures
         seo.ogSlug = `compare-${competitor.slug}`
+        seo.ogType = 'article'
+        seo.markdownHref = `/compare/${competitor.slug}.md`
     }
     applySeo()
-    $effect(applySeo)
+    $effect(() => {
+        applySeo()
+        return () => {
+            if (!seo) return
+            seo.title = undefined
+            seo.description = undefined
+            seo.h1 = undefined
+            seo.ogTitle = undefined
+            seo.ogTagline = undefined
+            seo.ogFeatures = undefined
+            seo.ogSlug = undefined
+            seo.ogType = undefined
+            seo.markdownHref = undefined
+        }
+    })
+
+    const siteOrigin = $derived(ours.url.replace(/\/+$/, ''))
 
     const articleJsonLd = $derived.by(() => {
         if (!emitJsonLd) return ''
-        return `<${'script'} type="application/ld+json">${JSON.stringify({
+        return serializeJsonLd({
             '@context': 'https://schema.org',
             '@type': 'Article',
             headline: `${ours.name} vs ${competitor.name}`,
             description: competitor.seoDescription ?? competitor.description,
-            author: { '@type': 'Organization', name: 'Humanspeak', url: 'https://humanspeak.com' },
-            publisher: {
-                '@type': 'Organization',
-                name: 'Humanspeak',
-                url: 'https://humanspeak.com'
-            },
+            image: `${siteOrigin}/social-cards/og-compare-${competitor.slug}.png`,
+            author: createHumanspeakOrg(),
+            publisher: createHumanspeakOrg(),
             mainEntityOfPage: {
                 '@type': 'WebPage',
-                '@id': `${ours.url}/compare/${competitor.slug}`
+                '@id': `${siteOrigin}/compare/${competitor.slug}`
             },
             about: [
                 {
@@ -121,11 +137,11 @@
                     '@type': 'SoftwareApplication',
                     name: competitor.name,
                     applicationCategory: 'DeveloperApplication',
-                    ...(competitor.website ? { url: competitor.website }: {})
+                    ...(competitor.website ? { url: competitor.website } : {})
                 }
             ],
             keywords: competitor.keywords
-        })}</${'script'}>`
+        })
     })
 
     type CellShape = { kind: 'yes' | 'no' | 'text'; text: string }

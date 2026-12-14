@@ -5,6 +5,11 @@
 <script lang="ts">
     import type { DocsKitConfig } from '../config.js'
     import type { BlogPostMeta } from '../types/blog.js'
+    import {
+        createHumanspeakOrg,
+        isHumanspeakOrgAuthor,
+        serializeJsonLd
+    } from '../utils/json-ld.js'
 
     const {
         post,
@@ -16,40 +21,37 @@
         basePath?: string
     } = $props()
 
+    const siteOrigin = $derived(config.url.replace(/\/+$/, ''))
+
     const ogImageUrl = $derived(
         post.ogSlug
-            ? `${config.url}/social-cards/og-${post.ogSlug}.png`
-            : `${config.url}/og-default.png`
+            ? `${siteOrigin}/social-cards/og-${post.ogSlug}.png`
+            : `${siteOrigin}/og-default.png`
+    )
+
+    const author = $derived(
+        isHumanspeakOrgAuthor(post.author)
+            ? createHumanspeakOrg()
+            : { '@type': 'Person', name: post.author }
     )
 
     const jsonLd = $derived(
-        `<${'script'} type="application/ld+json">${JSON.stringify({
+        serializeJsonLd({
             '@context': 'https://schema.org',
             '@type': 'Article',
             headline: post.title,
             description: post.description,
             datePublished: post.date,
-            author: {
-                '@type': 'Organization',
-                name: 'Humanspeak, Inc.',
-                url: 'https://humanspeak.com'
-            },
-            publisher: {
-                '@type': 'Organization',
-                name: 'Humanspeak, Inc.',
-                url: 'https://humanspeak.com',
-                logo: {
-                    '@type': 'ImageObject',
-                    url: 'https://humanspeak.com/humanspeak.svg'
-                }
-            },
+            dateModified: post.date,
+            author,
+            publisher: createHumanspeakOrg({ includeLogo: true }),
             mainEntityOfPage: {
                 '@type': 'WebPage',
-                '@id': `${config.url}${basePath}/${post.slug}`
+                '@id': `${siteOrigin}${basePath}/${post.slug}`
             },
             image: ogImageUrl,
             keywords: post.tags.join(', ')
-        })}</${'script'}>`
+        })
     )
 </script>
 

@@ -12,6 +12,9 @@ export type SeoContext = {
     ogTagline?: string
     ogFeatures?: string[]
     ogSlug?: string
+    ogType?: 'website' | 'article'
+    /** Site-relative `.md` mirror URL for `<link rel="alternate" type="text/markdown">`. */
+    markdownHref?: string
 }
 
 const SeoContextSymbol = Symbol('seo')

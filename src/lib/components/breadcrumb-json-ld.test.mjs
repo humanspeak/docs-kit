@@ -9,6 +9,7 @@ import { render } from 'svelte/server'
 const output = await mkdtemp(new URL('../../../.svelte-kit/breadcrumb-test-', import.meta.url))
 after(() => rm(output, { recursive: true, force: true }))
 const contextUrl = new URL('../../../dist/contexts/breadcrumb.js', import.meta.url).href
+const jsonLdUrl = new URL('../../../dist/utils/json-ld.js', import.meta.url).href
 
 async function compileComponent(relativePath, filename, replacements) {
     const source = await readFile(new URL(relativePath, import.meta.url), 'utf8')
@@ -18,7 +19,8 @@ async function compileComponent(relativePath, filename, replacements) {
 }
 
 await compileComponent('./BreadcrumbJsonLd.svelte', 'BreadcrumbJsonLd.mjs', [
-    ['../contexts/breadcrumb.js', contextUrl]
+    ['../contexts/breadcrumb.js', contextUrl],
+    ['../utils/json-ld.js', jsonLdUrl]
 ])
 await compileComponent('./fixtures/BreadcrumbJsonLd.test.svelte', 'Fixture.mjs', [
     ['../../contexts/breadcrumb.js', contextUrl],
@@ -97,4 +99,17 @@ test('retains a sole unlinked current page after Home', () => {
 test('emits no BreadcrumbList for empty or absent context', () => {
     renderTrail([])
     renderTrail(undefined)
+})
+
+test('escapes </script> sequences in breadcrumb titles so JSON-LD cannot break out', () => {
+    const maliciousTitle = 'XSS </script><img src=x> Title'
+    const context = {
+        breadcrumbs: [{ title: 'Docs', href: '/docs' }, { title: maliciousTitle }]
+    }
+    const { head } = render(Fixture, { props: { config, context } })
+    assert.doesNotMatch(head, /<\/script><img/i)
+    const scripts = [...head.matchAll(/<script type="application\/ld\+json">(.*?)<\/script>/gs)]
+    assert.equal(scripts.length, 1)
+    const schema = JSON.parse(scripts[0][1])
+    assert.equal(schema.itemListElement[2].name, maliciousTitle)
 })
