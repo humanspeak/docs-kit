@@ -1,9 +1,5 @@
-// Components (v1 — legacy Tailwind-prose chrome)
+// Structured data
 export { default as BlogArticleJsonLd } from '../components/BlogArticleJsonLd.svelte'
-export { default as BlogCard } from '../components/BlogCard.svelte'
-export { default as BlogIndex } from '../components/BlogIndex.svelte'
-export { default as BlogLayout } from '../components/BlogLayout.svelte'
-export { default as BlogPost } from '../components/BlogPost.svelte'
 
 // Components (v2 — brutalist sheet, matches HeaderV2/FooterV2/ExampleV2)
 export { default as BlogIndexV2 } from '../components/BlogIndexV2.svelte'
