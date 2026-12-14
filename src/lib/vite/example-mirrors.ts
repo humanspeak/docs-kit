@@ -27,6 +27,32 @@ import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve as resolvePath, sep } from 'node:path'
 import type { Plugin, ViteDevServer } from 'vite'
 
+import {
+    extractConstArray,
+    findConstArray,
+    notesFromSnippet,
+    optionalArrayField,
+    optionalIdentifierField,
+    optionalSeoString,
+    parseBarCells,
+    parseCodeSamples,
+    parseSnippets,
+    requiredObjectField,
+    requiredSeoString,
+    requiredStringField,
+    splitTopLevelObjects,
+    stripTitleSuffix,
+    titleFromObject,
+    type BarCell,
+    type DemoCodeSample
+} from './svelte-source-parser.js'
+
+const regenerationPromisesKey = Symbol.for('docs-kit:example-mirrors:regeneration-promises')
+
+interface ExampleMirrorsGlobal {
+    [regenerationPromisesKey]?: Map<string, Promise<number>>
+}
+
 export interface ExampleMirrorsOptions {
     /** Public site URL used in source-attribution headers. Required. */
     siteUrl: string
@@ -52,6 +78,9 @@ export interface ExampleMirrorsOptions {
     /** Optional repository/source browser base URL. When set, source file
      *  references link to `${sourceBaseUrl}/${demoDir}/${sample}`. */
     sourceBaseUrl?: string
+    /** Allow `buildStart` to write mirrors while running under Vitest
+     *  (`process.env.VITEST === 'true'`). Default `false`. */
+    runInVitest?: boolean
 }
 
 interface ResolvedOptions {
@@ -64,6 +93,7 @@ interface ResolvedOptions {
     pageFile: string
     examplesRoute: string
     sourceBaseUrl: string
+    runInVitest: boolean
 }
 
 interface ExampleIndexItem {
@@ -73,19 +103,13 @@ interface ExampleIndexItem {
     description: string
 }
 
-interface DemoCodeSample {
-    key: string
-    id: string
-    label: string
-}
-
 interface ExampleSectionMirror {
     figId: string
     tag: string
     title: string
     description: string
     notes: string[]
-    barCells: { key: string; value: string }[]
+    barCells: BarCell[]
     samples: DemoCodeSample[]
 }
 
@@ -110,10 +134,51 @@ function resolveOptions(opts: ExampleMirrorsOptions): ResolvedOptions {
         indexOutput: opts.indexOutput ?? 'static/examples.md',
         pageFile: opts.pageFile ?? '+page.svelte',
         examplesRoute: `/${(opts.examplesRoute ?? '/examples').replace(/^\/+|\/+$/g, '')}`,
-        sourceBaseUrl: opts.sourceBaseUrl?.replace(/\/+$/, '') ?? ''
+        sourceBaseUrl: opts.sourceBaseUrl?.replace(/\/+$/, '') ?? '',
+        runInVitest: opts.runInVitest ?? false
     }
 }
 
+function isInsideDir(file: string, dir: string): boolean {
+    return file === dir || file.startsWith(dir + sep)
+}
+
+async function writeIfChanged(outPath: string, next: string): Promise<boolean> {
+    if (existsSync(outPath)) {
+        try {
+            if ((await readFile(outPath, 'utf8')) === next) return false
+        } catch {
+            /* fall through and write */
+        }
+    }
+    await mkdir(dirname(outPath), { recursive: true })
+    await writeFile(outPath, next, 'utf8')
+    return true
+}
+
+async function pruneStaleMirrors(outputAbs: string, expectedFiles: Set<string>): Promise<void> {
+    let entries
+    try {
+        entries = await readdir(outputAbs, { withFileTypes: true })
+    } catch {
+        return
+    }
+
+    await Promise.all(
+        entries
+            .filter(
+                (entry) =>
+                    entry.isFile() && entry.name.endsWith('.md') && !expectedFiles.has(entry.name)
+            )
+            .map((entry) => rm(resolvePath(outputAbs, entry.name), { force: true }))
+    )
+}
+
+/**
+ * Write current mirrors first and prune stale `.md` files afterwards so
+ * concurrent readers never see a wiped output directory and unrelated files
+ * inside `outputDir` are preserved.
+ */
 async function regenerateAll(opts: ResolvedOptions): Promise<number> {
     const examplesAbs = resolvePath(opts.root, opts.examplesDir)
     const outputAbs = resolvePath(opts.root, opts.outputDir)
@@ -126,20 +191,26 @@ async function regenerateAll(opts: ResolvedOptions): Promise<number> {
     const indexItems = indexSource ? parseExampleIndex(indexSource) : []
     const pages = await parseExamplePages({ examplesAbs, indexItems, pageFile: opts.pageFile })
 
-    await rm(outputAbs, { force: true, recursive: true })
+    const renderedPages = await Promise.all(
+        pages.map(async (page) => ({
+            fileName: `${page.slug}.md`,
+            body: await renderExamplePageMarkdown({ page, opts })
+        }))
+    )
+
     await mkdir(outputAbs, { recursive: true })
     await mkdir(dirname(indexOutputAbs), { recursive: true })
-    await writeFile(indexOutputAbs, renderExampleIndexMarkdown({ items: indexItems, pages, opts }))
+    await writeIfChanged(
+        indexOutputAbs,
+        renderExampleIndexMarkdown({ items: indexItems, pages, opts })
+    )
 
     await Promise.all(
-        pages.map(async (page) => {
-            await writeFile(
-                join(outputAbs, `${page.slug}.md`),
-                await renderExamplePageMarkdown({ page, opts }),
-                'utf8'
-            )
-        })
+        renderedPages.map(({ fileName, body }) => writeIfChanged(join(outputAbs, fileName), body))
     )
+
+    const expectedFiles = new Set(renderedPages.map((page) => page.fileName))
+    await pruneStaleMirrors(outputAbs, expectedFiles)
 
     return pages.length
 }
@@ -174,14 +245,6 @@ async function parseExamplePages({
     )
 }
 
-/**
- * Parse the optional curated `const examples = [{ slug, title, tag,
- * description }]` index from the examples landing page. Returns `[]` when the
- * page declares no such array — many sites build their index dynamically
- * (`$derived`, a sitemap walk, etc.), in which case the plugin discovers
- * examples straight from the route folder instead. A curated array, when
- * present, drives ordering and the advertised tags.
- */
 function parseExampleIndex(source: string): ExampleIndexItem[] {
     const arraySource = findConstArray(source, 'examples')
     if (arraySource === null) return []
@@ -229,111 +292,6 @@ function parseExamplePage({ slug, source }: { slug: string; source: string }): E
     })
 
     return { slug, title: pageTitle, description, sections }
-}
-
-function parseSnippets(source: string): Map<string, string> {
-    const snippets = new Map<string, string>()
-    const snippetPattern = /\{#snippet\s+([A-Za-z_$][\w$]*)\(\)\}/g
-    let match: RegExpExecArray | null
-
-    while ((match = snippetPattern.exec(source))) {
-        const name = match[1]
-        const contentStart = match.index + match[0].length
-        const contentEnd = source.indexOf('{/snippet}', contentStart)
-
-        if (contentEnd === -1) {
-            throw new Error(`[docs-kit:example-mirrors] Missing closing {/snippet} for ${name}`)
-        }
-
-        snippets.set(name, source.slice(contentStart, contentEnd))
-        snippetPattern.lastIndex = contentEnd + '{/snippet}'.length
-    }
-
-    return snippets
-}
-
-/**
- * Extract `(key, id, label)` triples from `demoCodeSample(...)` calls. Also
- * matches site-local plural wrappers named `demoCodeSamples(...)`, which
- * share the same leading arguments.
- */
-function parseCodeSamples(source: string): DemoCodeSample[] {
-    const samples: DemoCodeSample[] = []
-    const callPattern = /\bdemoCodeSamples?\(/g
-    let match: RegExpExecArray | null
-
-    while ((match = callPattern.exec(source))) {
-        const argsStart = match.index + match[0].length - 1
-        const argsSource = readBalanced(source, argsStart, '(', ')')
-        const args = splitTopLevelArguments(argsSource)
-            .slice(0, 3)
-            .map((argument) => decodeStringLiteral(argument.trim()))
-
-        if (args.length === 3) {
-            const [key, id, label] = args
-            samples.push({ key, id, label })
-        }
-
-        callPattern.lastIndex = argsStart + argsSource.length + 2
-    }
-
-    return samples
-}
-
-function notesFromSnippet(source: string): string[] {
-    const notes: string[] = []
-    const itemPattern = /<li\b[^>]*>([\s\S]*?)<\/li>/g
-    let match: RegExpExecArray | null
-
-    while ((match = itemPattern.exec(source))) {
-        const note = htmlFragmentToMarkdown(match[1])
-        if (note) notes.push(note)
-    }
-
-    return notes
-}
-
-function htmlFragmentToMarkdown(source: string): string {
-    return normalizeInline(
-        source
-            .replace(/<!--[\s\S]*?-->/g, '')
-            .replace(/<\s*[A-Z][A-Za-z0-9]*(?:\s[^>]*)?\/>/g, '')
-            .replace(
-                /<a\b[^>]*href=(['"])(.*?)\1[^>]*>([\s\S]*?)<\/a>/g,
-                (_match, _quote: string, href: string, label: string) =>
-                    `[${htmlFragmentToMarkdown(label)}](${href})`
-            )
-            .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/g, (_match, code: string) => {
-                const cleanCode = normalizeInline(cleanSvelteStringExpression(stripTags(code)))
-                return cleanCode ? `\`${cleanCode.replaceAll('`', '\\`')}\`` : ''
-            })
-            .replace(/<br\s*\/?>/g, ' ')
-            .replace(/<\/p>|<\/div>|<\/span>/g, ' ')
-            .replace(/<[^>]+>/g, ' ')
-    )
-}
-
-function cleanSvelteStringExpression(source: string): string {
-    const trimmed = decodeHtml(source).trim()
-    const match = /^\{\s*(['"`])([\s\S]*)\1\s*\}$/.exec(trimmed)
-    if (!match) return trimmed
-
-    return decodeStringBody(match[2], match[1])
-}
-
-function parseBarCells(source: string): { key: string; value: string }[] {
-    const cells: { key: string; value: string }[] = []
-    const cellPattern = /\{\s*k:\s*(['"`])([\s\S]*?)\1\s*,\s*v:\s*(['"`])([\s\S]*?)\3\s*\}/g
-    let match: RegExpExecArray | null
-
-    while ((match = cellPattern.exec(source))) {
-        cells.push({
-            key: normalizeInline(decodeStringBody(match[2], match[1])),
-            value: normalizeInline(decodeStringBody(match[4], match[3]))
-        })
-    }
-
-    return cells
 }
 
 async function renderExamplePageMarkdown({
@@ -436,13 +394,21 @@ async function resolveSampleFiles(
 ): Promise<SampleFile[]> {
     const demoAbs = resolvePath(opts.root, opts.demoDir)
     const entryAbs = resolvePath(demoAbs, sample.key)
-    const exampleRoot = sample.key.includes('/')
-        ? resolvePath(demoAbs, sample.key.split('/')[0])
+
+    if (!isInsideDir(entryAbs, demoAbs) || entryAbs === demoAbs) {
+        throw new Error(
+            `[docs-kit:example-mirrors] Sample key "${sample.key}" escapes demoDir (${opts.demoDir})`
+        )
+    }
+
+    const relFromDemo = relative(demoAbs, entryAbs).split(sep).join('/')
+    const exampleRoot = relFromDemo.includes('/')
+        ? resolvePath(demoAbs, relFromDemo.split('/')[0])
         : demoAbs
     const files: SampleFile[] = [
         {
             label: sample.label,
-            relPath: `${opts.demoDir}/${sample.key}`,
+            relPath: `${opts.demoDir}/${relFromDemo}`,
             source: await readFile(entryAbs, 'utf8')
         }
     ]
@@ -452,7 +418,7 @@ async function resolveSampleFiles(
         for (const specifier of localSvelteImports(source)) {
             const resolved = resolvePath(dirname(fileAbs), specifier)
             if (seen.has(resolved)) continue
-            if (!resolved.startsWith(exampleRoot + sep)) continue
+            if (!isInsideDir(resolved, exampleRoot) || resolved === exampleRoot) continue
             if (!existsSync(resolved)) continue
 
             seen.add(resolved)
@@ -480,9 +446,6 @@ function renderExampleIndexMarkdown({
     pages: ExamplePageMirror[]
     opts: ResolvedOptions
 }): string {
-    // When no curated index array is present, build the list from the
-    // folder-discovered pages, advertising each example's primary section
-    // tag (falling back to a generic label only when a page has no sections).
     const indexItems =
         items.length > 0
             ? items
@@ -534,353 +497,8 @@ function codeFence(source: string, language: string): string {
     return `${fence}${language}\n${source.trimEnd()}\n${fence}`
 }
 
-/**
- * Locate a `const <name> = [ … ]` array literal and return its inner source,
- * or `null` when the file declares no such array (e.g. the index page builds
- * its list dynamically). Callers that require the array use
- * {@link extractConstArray}; callers that can fall back to folder discovery
- * use this nullable form directly.
- */
-function findConstArray(source: string, constName: string): string | null {
-    const pattern = new RegExp(`const\\s+${constName}\\b[^=]*=\\s*\\[`)
-    const match = pattern.exec(source)
-    if (!match) return null
-
-    return readBalanced(source, match.index + match[0].length - 1, '[', ']')
-}
-
-function extractConstArray(source: string, constName: string): string {
-    const arraySource = findConstArray(source, constName)
-    if (arraySource === null)
-        throw new Error(`[docs-kit:example-mirrors] Could not find const ${constName} array`)
-
-    return arraySource
-}
-
-function splitTopLevelObjects(source: string): string[] {
-    const objects: string[] = []
-    let index = 0
-
-    while (index < source.length) {
-        const objectStart = source.indexOf('{', index)
-        if (objectStart === -1) break
-
-        const objectSource = readBalanced(source, objectStart, '{', '}')
-        objects.push(objectSource)
-        index = objectStart + objectSource.length + 2
-    }
-
-    return objects
-}
-
-function splitTopLevelArguments(source: string): string[] {
-    const args: string[] = []
-    let currentStart = 0
-    let depth = 0
-    let quote = ''
-    let escaped = false
-    let lineComment = false
-    let blockComment = false
-
-    for (let index = 0; index < source.length; index += 1) {
-        const char = source[index]
-        const next = source[index + 1]
-
-        if (lineComment) {
-            if (char === '\n') lineComment = false
-            continue
-        }
-
-        if (blockComment) {
-            if (char === '*' && next === '/') {
-                blockComment = false
-                index += 1
-            }
-            continue
-        }
-
-        if (quote) {
-            if (escaped) {
-                escaped = false
-            } else if (char === '\\') {
-                escaped = true
-            } else if (char === quote) {
-                quote = ''
-            }
-            continue
-        }
-
-        if (char === '/' && next === '/') {
-            lineComment = true
-            index += 1
-            continue
-        }
-
-        if (char === '/' && next === '*') {
-            blockComment = true
-            index += 1
-            continue
-        }
-
-        if (char === '"' || char === "'" || char === '`') {
-            quote = char
-            continue
-        }
-
-        if (char === '(' || char === '[' || char === '{') depth += 1
-        if (char === ')' || char === ']' || char === '}') depth -= 1
-
-        if (char === ',' && depth === 0) {
-            args.push(source.slice(currentStart, index).trim())
-            currentStart = index + 1
-        }
-    }
-
-    const lastArg = source.slice(currentStart).trim()
-    if (lastArg) args.push(lastArg)
-
-    return args
-}
-
-function requiredStringField(source: string, field: string): string {
-    return normalizeInline(decodeStringLiteral(requiredField(source, field)))
-}
-
-function optionalIdentifierField(source: string, field: string): string | undefined {
-    const value = optionalField(source, field)
-    if (!value) return undefined
-
-    return /^[A-Za-z_$][\w$]*$/.test(value) ? value : undefined
-}
-
-function requiredObjectField(source: string, field: string): string {
-    const value = requiredField(source, field)
-    if (!value.startsWith('{'))
-        throw new Error(`[docs-kit:example-mirrors] Field ${field} is not an object`)
-
-    return readBalanced(value, 0, '{', '}')
-}
-
-function optionalArrayField(source: string, field: string): string | undefined {
-    const value = optionalField(source, field)
-    if (!value || !value.startsWith('[')) return undefined
-
-    return readBalanced(value, 0, '[', ']')
-}
-
-function titleFromObject(source: string): string {
-    return normalizeInline(
-        ['prefix', 'accent', 'suffix', 'end']
-            .map((field) => {
-                const value = optionalField(source, field)
-                return value ? decodeStringLiteral(value) : ''
-            })
-            .join('')
-    )
-}
-
-function requiredSeoString(source: string, field: string): string {
-    const value = optionalSeoString(source, field)
-    if (!value) throw new Error(`[docs-kit:example-mirrors] Missing seo.${field}`)
-
-    return value
-}
-
-function optionalSeoString(source: string, field: string): string | undefined {
-    if (field === 'h1') {
-        const h1Match = /seo\.h1\s*=\s*\{/.exec(source)
-        if (!h1Match) return undefined
-
-        const objectStart = h1Match.index + h1Match[0].length - 1
-        const objectSource = readBalanced(source, objectStart, '{', '}')
-        const title = optionalField(objectSource, 'title')
-        return title ? normalizeInline(decodeStringLiteral(title)) : undefined
-    }
-
-    const match = new RegExp(`seo\\.${field}\\s*=`).exec(source)
-    if (!match) return undefined
-
-    const valueStart = skipWhitespace(source, match.index + match[0].length)
-    return normalizeInline(decodeStringLiteral(readStringLiteral(source, valueStart)))
-}
-
-function requiredField(source: string, field: string): string {
-    const value = optionalField(source, field)
-    if (!value) throw new Error(`[docs-kit:example-mirrors] Missing field ${field}`)
-
-    return value
-}
-
-function optionalField(source: string, field: string): string | undefined {
-    const pattern = new RegExp(`\\b${field}\\s*:`)
-    const match = pattern.exec(source)
-    if (!match) return undefined
-
-    const valueStart = skipWhitespace(source, match.index + match[0].length)
-    const char = source[valueStart]
-
-    if (char === '"' || char === "'" || char === '`') {
-        return readStringLiteral(source, valueStart)
-    }
-
-    if (char === '{') {
-        const content = readBalanced(source, valueStart, '{', '}')
-        return `{${content}}`
-    }
-
-    if (char === '[') {
-        const content = readBalanced(source, valueStart, '[', ']')
-        return `[${content}]`
-    }
-
-    const scalarMatch = /^[A-Za-z_$][\w$]*/.exec(source.slice(valueStart))
-    if (scalarMatch) return scalarMatch[0]
-
-    return undefined
-}
-
-function readBalanced(source: string, openIndex: number, open: string, close: string): string {
-    if (source[openIndex] !== open) {
-        throw new Error(`[docs-kit:example-mirrors] Expected ${open} at index ${openIndex}`)
-    }
-
-    let depth = 0
-    let quote = ''
-    let escaped = false
-    let lineComment = false
-    let blockComment = false
-
-    for (let index = openIndex; index < source.length; index += 1) {
-        const char = source[index]
-        const next = source[index + 1]
-
-        if (lineComment) {
-            if (char === '\n') lineComment = false
-            continue
-        }
-
-        if (blockComment) {
-            if (char === '*' && next === '/') {
-                blockComment = false
-                index += 1
-            }
-            continue
-        }
-
-        if (quote) {
-            if (escaped) {
-                escaped = false
-            } else if (char === '\\') {
-                escaped = true
-            } else if (char === quote) {
-                quote = ''
-            }
-            continue
-        }
-
-        if (char === '/' && next === '/') {
-            lineComment = true
-            index += 1
-            continue
-        }
-
-        if (char === '/' && next === '*') {
-            blockComment = true
-            index += 1
-            continue
-        }
-
-        if (char === '"' || char === "'" || char === '`') {
-            quote = char
-            continue
-        }
-
-        if (char === open) depth += 1
-
-        if (char === close) {
-            depth -= 1
-            if (depth === 0) return source.slice(openIndex + 1, index)
-        }
-    }
-
-    throw new Error(`[docs-kit:example-mirrors] Missing closing ${close}`)
-}
-
-function readStringLiteral(source: string, start: number): string {
-    const quote = source[start]
-    let escaped = false
-
-    for (let index = start + 1; index < source.length; index += 1) {
-        const char = source[index]
-
-        if (escaped) {
-            escaped = false
-        } else if (char === '\\') {
-            escaped = true
-        } else if (char === quote) {
-            return source.slice(start, index + 1)
-        }
-    }
-
-    throw new Error(`[docs-kit:example-mirrors] Missing closing quote for string at index ${start}`)
-}
-
-function decodeStringLiteral(source: string): string {
-    const quote = source[0]
-    if (quote !== '"' && quote !== "'" && quote !== '`') {
-        throw new Error(
-            `[docs-kit:example-mirrors] Expected string literal, got ${source.slice(0, 20)}`
-        )
-    }
-
-    return decodeStringBody(source.slice(1, -1), quote)
-}
-
-function decodeStringBody(source: string, quote: string): string {
-    return decodeHtml(
-        source
-            .replaceAll(`\\${quote}`, quote)
-            .replaceAll('\\`', '`')
-            .replaceAll("\\'", "'")
-            .replaceAll('\\"', '"')
-            .replaceAll('\\n', '\n')
-            .replaceAll('\\r', '\r')
-            .replaceAll('\\t', '\t')
-            .replaceAll('\\\\', '\\')
-    )
-}
-
-function stripTags(source: string): string {
-    return source.replace(/<[^>]+>/g, ' ')
-}
-
-function decodeHtml(source: string): string {
-    return source
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&amp;', '&')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&#39;', "'")
-        .replaceAll('&apos;', "'")
-        .replaceAll('&nbsp;', ' ')
-}
-
-function normalizeInline(source: string): string {
-    return decodeHtml(source).replace(/\s+/g, ' ').trim()
-}
-
-function stripTitleSuffix(source: string): string {
-    return source.replace(/\s*\|\s*Examples\s*\|.*$/i, '').trim()
-}
-
 function ensureTrailingNewline(source: string): string {
     return source.endsWith('\n') ? source : `${source}\n`
-}
-
-function skipWhitespace(source: string, start: number): number {
-    let index = start
-    while (/\s/.test(source[index] ?? '')) index += 1
-    return index
 }
 
 function isWatched(absPath: string, opts: ResolvedOptions): boolean {
@@ -898,6 +516,32 @@ function isWatched(absPath: string, opts: ResolvedOptions): boolean {
 export function exampleMirrorsPlugin(userOptions: ExampleMirrorsOptions): Plugin {
     const opts = resolveOptions(userOptions)
 
+    async function regenerateOnce(): Promise<number> {
+        const globalState = globalThis as typeof globalThis & ExampleMirrorsGlobal
+        const inFlight = globalState[regenerationPromisesKey] ?? new Map<string, Promise<number>>()
+        globalState[regenerationPromisesKey] = inFlight
+
+        const key = JSON.stringify({
+            root: opts.root,
+            examplesAbs: resolvePath(opts.root, opts.examplesDir),
+            demoAbs: resolvePath(opts.root, opts.demoDir),
+            outputAbs: resolvePath(opts.root, opts.outputDir),
+            indexOutputAbs: resolvePath(opts.root, opts.indexOutput),
+            siteUrl: opts.siteUrl
+        })
+
+        let promise = inFlight.get(key)
+        if (!promise) {
+            promise = regenerateAll(opts).finally(() => {
+                if (inFlight.get(key) === promise) {
+                    inFlight.delete(key)
+                }
+            })
+            inFlight.set(key, promise)
+        }
+        return promise
+    }
+
     return {
         name: 'docs-kit:example-mirrors',
         configResolved(config) {
@@ -905,7 +549,8 @@ export function exampleMirrorsPlugin(userOptions: ExampleMirrorsOptions): Plugin
             opts.root = config.root
         },
         async buildStart() {
-            await regenerateAll(opts)
+            if (process.env.VITEST === 'true' && !opts.runInVitest) return
+            await regenerateOnce()
         },
         configureServer(server: ViteDevServer) {
             const examplesAbs = resolvePath(opts.root, opts.examplesDir)
@@ -913,10 +558,20 @@ export function exampleMirrorsPlugin(userOptions: ExampleMirrorsOptions): Plugin
 
             server.watcher.add([examplesAbs, demoAbs])
 
-            const onEvent = async (file: string) => {
+            let watchQueue: Promise<void> = Promise.resolve()
+            const onEvent = (file: string) => {
                 const abs = relative('', file) ? resolvePath(file) : file
                 if (!isWatched(abs, opts)) return
-                await regenerateAll(opts)
+                watchQueue = watchQueue.then(async () => {
+                    try {
+                        await regenerateAll(opts)
+                    } catch (err) {
+                        console.warn(
+                            `[docs-kit:example-mirrors] Failed to regenerate after change to ${abs}:`,
+                            err
+                        )
+                    }
+                })
             }
 
             server.watcher.on('add', onEvent)
