@@ -2,9 +2,11 @@
  * Vite plugin: docs-kit IndexNow submitter.
  *
  * Reads the sitemap manifest emitted by `sitemapManifestPlugin()` and submits
- * the public URLs to IndexNow after a production build. This replaces per-repo
- * `deploy:indexnow` scripts while keeping the ping coupled to real production
- * builds only; `pnpm dev` and non-production build modes do not call IndexNow.
+ * the public URLs to IndexNow after a production deploy build. This replaces
+ * per-repo `deploy:indexnow` scripts while keeping pings gated to production
+ * deploys only — local `vite build` runs, `pnpm dev`, and PR preview branches
+ * do not call IndexNow unless `enabled: true` (or `INDEXNOW_SUBMIT=true`) is
+ * explicitly set.
  *
  * Wiring (consumer's `vite.config.ts`):
  *
@@ -29,6 +31,8 @@ import type { Plugin } from 'vite'
 
 type SitemapManifest = Record<string, string>
 
+const INDEXNOW_KEY_RE = /^[A-Za-z0-9-]{8,128}$/
+const DEFAULT_TIMEOUT_MS = 10_000
 const submissionPromisesKey = Symbol.for('docs-kit:indexnow:submission-promises')
 
 interface IndexNowGlobal {
@@ -60,6 +64,17 @@ export interface IndexNowOptions {
     /** Set false to log IndexNow failures without failing the build. Default true. */
     failOnError?: boolean
     /**
+     * Explicit opt-in/opt-out for IndexNow submission.
+     *
+     * Defaults to `process.env.INDEXNOW_SUBMIT === 'true' || (process.env.CF_PAGES === '1' && process.env.CF_PAGES_BRANCH === 'main')`
+     * so submissions run only in production deploy environments — never on
+     * local `pnpm build` runs or PR preview branches unless `enabled: true` is
+     * explicitly passed.
+     */
+    enabled?: boolean
+    /** Request timeout in milliseconds passed to `AbortSignal.timeout()`. Default `10_000`. */
+    timeoutMs?: number
+    /**
      * Build mode that is allowed to submit. Default `production`.
      * Pass `false` to allow any `vite build` mode.
      */
@@ -71,6 +86,19 @@ export interface IndexNowOptions {
 function assertOptions(options: IndexNowOptions) {
     if (!options.siteUrl) throw new Error('[docs-kit:indexnow] `siteUrl` option is required')
     if (!options.key) throw new Error('[docs-kit:indexnow] `key` option is required')
+    if (!INDEXNOW_KEY_RE.test(options.key)) {
+        throw new Error(
+            '[docs-kit:indexnow] `key` must match /^[A-Za-z0-9-]{8,128}$/ (8 to 128 ASCII alphanumeric or hyphen characters)'
+        )
+    }
+}
+
+function resolveEnabled(enabledOption: boolean | undefined): boolean {
+    if (enabledOption !== undefined) return enabledOption
+    return (
+        process.env.INDEXNOW_SUBMIT === 'true' ||
+        (process.env.CF_PAGES === '1' && process.env.CF_PAGES_BRANCH === 'main')
+    )
 }
 
 function normalizeSiteUrl(siteUrl: string): URL {
@@ -118,6 +146,7 @@ export function indexNowPlugin(userOptions: IndexNowOptions): Plugin {
     const endpoint = userOptions.endpoint ?? 'https://api.indexnow.org/indexnow'
     const excludePrefixes = userOptions.excludePrefixes ?? ['/social-cards']
     const failOnError = userOptions.failOnError ?? true
+    const timeoutMs = userOptions.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const productionMode = userOptions.productionMode ?? 'production'
     let root = userOptions.root ?? process.cwd()
     let manifestPath = resolvePath(
@@ -149,22 +178,32 @@ export function indexNowPlugin(userOptions: IndexNowOptions): Plugin {
         let submissionPromise = submissionPromises.get(submissionKey)
         if (!submissionPromise) {
             submissionPromise = submitIndexNow()
+                .then((completed) => {
+                    if (!completed) {
+                        submissionPromises.delete(submissionKey)
+                    }
+                })
+                .catch((err) => {
+                    submissionPromises.delete(submissionKey)
+                    throw err
+                })
             submissionPromises.set(submissionKey, submissionPromise)
         }
 
         await submissionPromise
     }
 
-    async function submitIndexNow() {
+    async function submitIndexNow(): Promise<boolean> {
         if (keyFilePath !== false && !existsSync(keyFilePath)) {
             console.log(
                 `[docs-kit:indexnow] Skipping submission because key file is missing: ${keyFilePath}`
             )
-            return
+            return true
         }
 
         const manifest = await readManifest(manifestPath)
         const manifestUrls = Object.keys(manifest)
+            .map((route) => (route.startsWith('/') ? route : `/${route}`))
             .filter((route) => !excludePrefixes.some((prefix) => route.startsWith(prefix)))
             .map((route) => normalizeRoute(route, siteUrl))
         const extraUrls = (userOptions.extraUrls ?? []).map((url) => normalizeRoute(url, siteUrl))
@@ -172,34 +211,43 @@ export function indexNowPlugin(userOptions: IndexNowOptions): Plugin {
 
         if (urlList.length === 0) {
             console.log('[docs-kit:indexnow] No URLs to submit')
-            return
+            return true
         }
 
         console.log(`[docs-kit:indexnow] Submitting ${urlList.length} URLs to IndexNow`)
 
-        const response = await fetch(endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json; charset=utf-8' },
-            body: JSON.stringify({
-                host,
-                key: userOptions.key,
-                keyLocation:
-                    userOptions.keyLocation ??
-                    new URL(`/${userOptions.key}.txt`, siteUrl).toString(),
-                urlList
+        try {
+            const response = await fetch(endpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json; charset=utf-8' },
+                signal: AbortSignal.timeout(timeoutMs),
+                body: JSON.stringify({
+                    host,
+                    key: userOptions.key,
+                    keyLocation:
+                        userOptions.keyLocation ??
+                        new URL(`/${userOptions.key}.txt`, siteUrl).toString(),
+                    urlList
+                })
             })
-        })
 
-        if (response.ok || response.status === 202) {
-            console.log(
-                `[docs-kit:indexnow] Accepted (${response.status}): ${urlList.length} URLs submitted`
-            )
-            return
+            if (response.ok || response.status === 202) {
+                console.log(
+                    `[docs-kit:indexnow] Accepted (${response.status}): ${urlList.length} URLs submitted`
+                )
+                return true
+            }
+
+            const message = `[docs-kit:indexnow] Rejected (${response.status}): ${await response.text()}`
+            if (failOnError) throw new Error(message)
+            console.warn(message)
+            return false
+        } catch (err) {
+            if (failOnError) throw err
+            const detail = err instanceof Error ? err.message : String(err)
+            console.warn(`[docs-kit:indexnow] Submission failed: ${detail}`)
+            return false
         }
-
-        const message = `[docs-kit:indexnow] Rejected (${response.status}): ${await response.text()}`
-        if (failOnError) throw new Error(message)
-        console.warn(message)
     }
 
     return {
@@ -212,7 +260,8 @@ export function indexNowPlugin(userOptions: IndexNowOptions): Plugin {
                 userOptions.manifestPath ?? 'src/lib/sitemap-manifest.json'
             )
             keyFilePath = resolveKeyFilePath(root, userOptions)
-            shouldSubmit = productionMode === false || config.mode === productionMode
+            const modeAllowed = productionMode === false || config.mode === productionMode
+            shouldSubmit = modeAllowed && resolveEnabled(userOptions.enabled)
         },
         async closeBundle() {
             if (!shouldSubmit) return

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -99,8 +99,9 @@ test('serializes complete, escaped, normalized, self-contained mirrors', () => {
     assert.doesNotMatch(page, /\r/)
 })
 
-test('writer removes stale markdown pages but preserves unrelated files and directories', async () => {
+test('writer removes stale markdown pages but preserves unrelated files and directories', async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'docs-kit-compare-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
     const outputDir = join(root, 'static/compare')
     await mkdir(join(outputDir, 'assets'), { recursive: true })
     await writeFile(join(outputDir, 'stale.md'), 'stale')
@@ -115,8 +116,9 @@ test('writer removes stale markdown pages but preserves unrelated files and dire
     ])
 })
 
-test('single llms comparisons input writes mirrors and md discovery links with html notes', async () => {
+test('single llms comparisons input writes mirrors and md discovery links with html notes', async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'docs-kit-llms-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
     const plugin = llmsPlugin({
         root,
         siteUrl: 'https://example.test',
@@ -137,8 +139,9 @@ test('single llms comparisons input writes mirrors and md discovery links with h
     )
 })
 
-test('llms-full appends comparison index and pages after docs with a boundary', async () => {
+test('llms-full appends comparison index and pages after docs with a boundary', async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'docs-kit-full-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
     await mkdir(join(root, 'static/docs'), { recursive: true })
     await writeFile(join(root, 'static/docs/start.md'), '<!-- Source: docs -->\n# Start\n')
     await writeComparisonMirrors(root, { ours, competitors, outputDir: 'static/compare' })
@@ -151,8 +154,9 @@ test('llms-full appends comparison index and pages after docs with a boundary', 
     assert.match(full, /# Our \| Library vs Small List/)
 })
 
-test('omitting comparisons preserves the existing llms output shape', async () => {
+test('omitting comparisons preserves the existing llms output shape', async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'docs-kit-legacy-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
     await runBuildStart(
         llmsPlugin({ root, siteUrl: 'https://example.test', pkgName: '@example/ours' })
     )
