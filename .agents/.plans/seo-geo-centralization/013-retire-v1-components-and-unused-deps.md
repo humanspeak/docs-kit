@@ -7,6 +7,11 @@
 > in the `README.md` that sits alongside this plan file (`.agents/.plans/seo-geo-centralization/README.md`) —
 > unless a reviewer dispatched you and told you they maintain the index.
 >
+> **Revision (2026-12-14, operator-approved):**
+>
+> - **Keep** `src/lib/styles/theme.css`, `src/lib/styles/prose.css`, and their `package.json` exports intact — `src/lib/styles/base.css` directly `@import`s both and all 11 consumer repos import `@humanspeak/docs-kit/styles/base.css` (and V2 components + `prose-v2.css` rely on `theme.css` tokens).
+> - **Keep** `ThemeToggle.svelte`, `src/lib/utils/shadcn.ts`, `bits-ui`/`clsx`/`tailwind-merge`, and the **5** `ui/dropdown-menu/` `.svelte` files it actually uses (`dropdown-menu.svelte`, `dropdown-menu-trigger.svelte`, `dropdown-menu-content.svelte`, `dropdown-menu-item.svelte`, plus transitive `dropdown-menu-portal.svelte`) with a trimmed `ui/dropdown-menu/index.ts`, deleting the **12** unused dropdown-menu `.svelte` files (since `svelte-page` on `origin/main` still imports `ThemeToggle`).
+>
 > **Drift check (run first)**: `git diff --stat 1432451..HEAD -- src/lib/index.ts src/lib/blog/index.ts package.json`
 > Check what Wave 1–2 plans changed in `src/lib/index.ts` and `package.json`, and preserve all Wave 1–2 additions (`ExampleDocLinkV2`, `ExamplePagerV2`, `./scripts/geo-seo`, etc.).
 
@@ -72,19 +77,16 @@ A fleet-wide scan across all 11 Humanspeak `*.svelte.page` repos on `origin/main
 - `src/lib/components/Header.svelte` (delete)
 - `src/lib/components/Sidebar.svelte` (delete)
 - `src/lib/components/TableOfContents.svelte` (delete)
-- `src/lib/components/ThemeToggle.svelte` (delete — ONLY if `svelte-page` has migrated to `ThemeToggleV2`; otherwise keep `ThemeToggle.svelte` + its 4 dropdown files and delete only the 14 unused dropdown files — see Step 1!)
-- `src/lib/components/ui/dropdown-menu/*` (delete unused 14 files, or entire folder if `ThemeToggle` is also retired)
-- `src/lib/styles/prose.css` (delete)
-- `src/lib/styles/theme.css` (delete)
-- `src/lib/utils/shadcn.ts` (delete only if `ui/dropdown-menu/` is fully removed)
+- `src/lib/components/ui/dropdown-menu/*` (delete the 12 unused `.svelte` files; keep `dropdown-menu.svelte`, `dropdown-menu-trigger.svelte`, `dropdown-menu-content.svelte`, `dropdown-menu-item.svelte`, `dropdown-menu-portal.svelte`, and trim `index.ts` to those 5 exports)
 - `src/lib/index.ts`
 - `src/lib/blog/index.ts`
 - `src/routes/+page.svelte` (only if it references a deleted V1 component)
-- `package.json` & `pnpm-lock.yaml` (remove `./styles/prose.css`, `./styles/theme.css`, and `bits-ui`/`clsx`/`tailwind-merge` if `ui/dropdown-menu/` is fully removed)
 
 **Out of scope** (do NOT touch, even though they look related):
 
-- Any `*V2.svelte` component, `RootLayout.svelte`, `SeoHead.svelte`, `SeoH1.svelte`, `SeoContextProvider.svelte`, `BreadcrumbContextProvider.svelte`, `BreadcrumbJsonLd.svelte`, `BlogArticleJsonLd.svelte`, `DocHeroCard.svelte`, `DocSlugStrip.svelte`, `OG.svelte`, `styles/base.css`, `styles/brutalist.css`, `styles/fonts.css`, `styles/prose-v2.css`.
+- `src/lib/styles/base.css`, `src/lib/styles/theme.css`, `src/lib/styles/prose.css`, `src/lib/styles/brutalist.css`, `src/lib/styles/fonts.css`, `src/lib/styles/prose-v2.css` (`base.css` imports `theme.css` and `prose.css` for all 11 consumers).
+- `src/lib/components/ThemeToggle.svelte`, `src/lib/utils/shadcn.ts`, `package.json`, `pnpm-lock.yaml` (retained for `svelte-page`'s `ThemeToggle` usage and `base.css` exports).
+- Any `*V2.svelte` component, `RootLayout.svelte`, `SeoHead.svelte`, `SeoH1.svelte`, `SeoContextProvider.svelte`, `BreadcrumbContextProvider.svelte`, `BreadcrumbJsonLd.svelte`, `BlogArticleJsonLd.svelte`, `DocHeroCard.svelte`, `DocSlugStrip.svelte`, `OG.svelte`.
 - `README.md` — owned by Plan 014.
 
 ## Git workflow
@@ -103,13 +105,12 @@ Run a quick check across `src/` for any imports of the 11 V1 components, `prose.
 
 **Verify**: `grep -rn "from './\(Admonition\|BlogCard\|BlogIndex\|BlogLayout\|BlogPost\|DocsLayout\|Example\|Footer\|Header\|Sidebar\|TableOfContents\).svelte'" src/` → inspect all matches so none break unexpectedly.
 
-### Step 2: Remove dead V1 components, styles, exports, and unused dropdown primitives
+### Step 2: Remove dead V1 components, exports, and unused dropdown primitives
 
-1. Delete the 11 zero-consumer V1 `.svelte` files and `src/lib/styles/prose.css`, `src/lib/styles/theme.css`.
-2. Delete unused `src/lib/components/ui/dropdown-menu/` files (all 18 + `src/lib/utils/shadcn.ts` + `ThemeToggle.svelte` if retiring `ThemeToggle`, or the 14 unused files otherwise).
-3. Remove corresponding re-exports from `src/lib/index.ts`, `src/lib/blog/index.ts`, and `./styles/prose.css` / `./styles/theme.css` from `package.json` `exports`.
-4. If `ui/dropdown-menu/` is fully removed, remove `bits-ui`, `clsx`, and `tailwind-merge` from `package.json` `dependencies` and run `pnpm install`.
-5. Update `src/routes/+page.svelte` if it imported any deleted V1 component.
+1. Delete the 11 zero-consumer V1 `.svelte` files (`Admonition`, `BlogCard`, `BlogIndex`, `BlogLayout`, `BlogPost`, `DocsLayout`, `Example`, `Footer`, `Header`, `Sidebar`, `TableOfContents`). Do **NOT** delete `src/lib/styles/prose.css`, `src/lib/styles/theme.css`, `ThemeToggle.svelte`, or `src/lib/utils/shadcn.ts`.
+2. Delete the 12 unused `src/lib/components/ui/dropdown-menu/*.svelte` files, keeping only the 5 files used by `ThemeToggle.svelte` (`dropdown-menu.svelte`, `dropdown-menu-trigger.svelte`, `dropdown-menu-content.svelte`, `dropdown-menu-item.svelte`, `dropdown-menu-portal.svelte`), and trim `src/lib/components/ui/dropdown-menu/index.ts` to export only those 5 components.
+3. Remove the 11 deleted V1 component re-exports from `src/lib/index.ts` and `src/lib/blog/index.ts` (preserving `ThemeToggle` and all Wave 1–2 additions).
+4. Update `src/routes/+page.svelte` only if it imported any deleted V1 component.
 
 **Verify**:
 
@@ -126,8 +127,9 @@ Run a quick check across `src/` for any imports of the 11 V1 components, `prose.
 - [ ] `pnpm run check` exits 0
 - [ ] `pnpm run test` exits 0
 - [ ] `trunk check` exits 0
-- [ ] All 11 zero-consumer V1 components (`Admonition`, `BlogCard`, `BlogIndex`, `BlogLayout`, `BlogPost`, `DocsLayout`, `Example`, `Footer`, `Header`, `Sidebar`, `TableOfContents`) and `styles/{prose,theme}.css` are removed from disk and exports
-- [ ] At least the 14 unused `ui/dropdown-menu/` files are removed (and all 18 + `ThemeToggle` + `bits-ui`/`clsx`/`tailwind-merge` if `svelte-page` is switching to `ThemeToggleV2`)
+- [ ] All 11 zero-consumer V1 components (`Admonition`, `BlogCard`, `BlogIndex`, `BlogLayout`, `BlogPost`, `DocsLayout`, `Example`, `Footer`, `Header`, `Sidebar`, `TableOfContents`) are removed from disk and exports
+- [ ] The 12 unused `ui/dropdown-menu/` `.svelte` files are removed, keeping the 5 files required by `ThemeToggle` (`dropdown-menu`, `trigger`, `content`, `item`, `portal`) + trimmed `index.ts`
+- [ ] `src/lib/styles/theme.css`, `src/lib/styles/prose.css`, `ThemeToggle.svelte`, `src/lib/utils/shadcn.ts`, and `package.json` remain intact
 - [ ] No files outside the in-scope list are modified (`git status`)
 - [ ] `.agents/.plans/seo-geo-centralization/README.md` status row for `013` updated to `DONE`
 
