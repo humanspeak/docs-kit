@@ -65,6 +65,10 @@
         "./scripts/favicon": {
             "types": "./dist/scripts/favicon.d.ts",
             "default": "./dist/scripts/favicon.js"
+        },
+        "./scripts/geo-seo": {
+            "types": "./dist/scripts/geo-seo.d.ts",
+            "default": "./dist/scripts/geo-seo.js"
         }
     },
     "files": [

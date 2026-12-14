@@ -40,9 +40,11 @@
  * ```
  */
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve as resolvePath, sep } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { join, resolve as resolvePath, sep } from 'node:path'
 import type { Plugin, ViteDevServer } from 'vite'
+
+import { findMarkdown, isVitest, readInsert, writeIfChanged } from './_shared.js'
 
 export interface LlmsFullOptions {
     /** Canonical site URL used in the header attribution line. Required. */
@@ -74,6 +76,11 @@ export interface LlmsFullOptions {
     output?: string
     /** Generated comparison mirrors directory. Default `static/compare`. */
     comparisonMirrorsDir?: string
+    /** Generated blog mirrors directory (written by `blogMirrorsPlugin`). Default `static/blog`. */
+    blogMirrorsDir?: string
+    /** Allow `buildStart` to write `llms-full.txt` while running under Vitest
+     *  (`process.env.VITEST === 'true'`). Default `false`. */
+    runInVitest?: boolean
 }
 
 interface ResolvedOptions {
@@ -85,6 +92,8 @@ interface ResolvedOptions {
     mirrorsDir: string
     output: string
     comparisonMirrorsDir: string
+    blogMirrorsDir: string
+    runInVitest: boolean
 }
 
 function resolveOptions(opts: LlmsFullOptions): ResolvedOptions {
@@ -98,67 +107,31 @@ function resolveOptions(opts: LlmsFullOptions): ResolvedOptions {
         root: opts.root ?? process.cwd(),
         mirrorsDir: opts.mirrorsDir ?? 'static/docs',
         output: opts.output ?? 'static/llms-full.txt',
-        comparisonMirrorsDir: opts.comparisonMirrorsDir ?? 'static/compare'
+        comparisonMirrorsDir: opts.comparisonMirrorsDir ?? 'static/compare',
+        blogMirrorsDir: opts.blogMirrorsDir ?? 'static/blog',
+        runInVitest: opts.runInVitest ?? false
     }
-}
-
-/**
- * Read a curated insert (`prepend` / `append`) from disk. Returns `''` when
- * the option is unset; returns `''` and warns once when the option is set
- * but the file is missing (so a typo doesn't silently drop content).
- */
-const _warned = new Set<string>()
-async function readInsert(rel: string, root: string, label: 'prepend' | 'append'): Promise<string> {
-    if (!rel) return ''
-    const abs = resolvePath(root, rel)
-    if (!existsSync(abs)) {
-        if (!_warned.has(abs)) {
-            _warned.add(abs)
-            console.warn(
-                `[docs-kit:llms-full] \`${label}\` set to "${rel}" but file does not exist; skipping.`
-            )
-        }
-        return ''
-    }
-    try {
-        const raw = await readFile(abs, 'utf8')
-        return raw.replace(/\s+$/, '')
-    } catch {
-        return ''
-    }
-}
-
-/** Absolute paths of every `.md` file under `dir`, including nested
- *  folders (doc mirrors follow their routes), sorted by relative path. */
-async function findMarkdown(dir: string, prefix = ''): Promise<string[]> {
-    const entries = await readdir(dir, { withFileTypes: true })
-    const found = await Promise.all(
-        entries.map(async (entry) => {
-            const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`
-            if (entry.isDirectory()) return findMarkdown(join(dir, entry.name), rel)
-            return entry.name.endsWith('.md') ? [rel] : []
-        })
-    )
-    return found.flat().sort()
 }
 
 /** Read every `.md` file under `mirrorsAbs` in path-sorted order. Returns
  *  an empty array (rather than throwing) when the directory doesn't
  *  exist yet — lets the plugin be a safe default in starter templates. */
-async function readMirrors(mirrorsAbs: string): Promise<string[]> {
+async function readMirrors(mirrorsAbs: string, excludeIndex = false): Promise<string[]> {
     if (!existsSync(mirrorsAbs)) return []
-    const files = await findMarkdown(mirrorsAbs)
+    const files = (await findMarkdown(mirrorsAbs)).filter((f) => !excludeIndex || f !== 'index.md')
     return Promise.all(files.map((f) => readFile(join(mirrorsAbs, f), 'utf8')))
 }
 
 async function buildFull(opts: ResolvedOptions): Promise<string> {
     const mirrorsAbs = resolvePath(opts.root, opts.mirrorsDir)
     const comparisonMirrorsAbs = resolvePath(opts.root, opts.comparisonMirrorsDir)
-    const [bodies, comparisonBodies, prependBody, appendBody] = await Promise.all([
+    const blogMirrorsAbs = resolvePath(opts.root, opts.blogMirrorsDir)
+    const [bodies, comparisonBodies, blogBodies, prependBody, appendBody] = await Promise.all([
         readMirrors(mirrorsAbs),
         readMirrors(comparisonMirrorsAbs),
-        readInsert(opts.prepend, opts.root, 'prepend'),
-        readInsert(opts.append, opts.root, 'append')
+        readMirrors(blogMirrorsAbs, true),
+        readInsert(opts.prepend, opts.root, 'prepend', 'docs-kit:llms-full'),
+        readInsert(opts.append, opts.root, 'append', 'docs-kit:llms-full')
     ])
 
     const header = [
@@ -186,38 +159,41 @@ async function buildFull(opts: ResolvedOptions): Promise<string> {
             comparisonBodies.map((comparison) => comparison.trim()).join('\n\n')
         )
     }
+    if (blogBodies.length > 0) {
+        parts.push(
+            '\n---\n\n<!-- Blog mirrors -->\n\n',
+            blogBodies.map((post) => post.trim()).join('\n\n')
+        )
+    }
     if (appendBody) parts.push('\n---\n', appendBody)
     return parts.join('\n') + '\n'
 }
+
+const PREREQUISITE_PLUGIN_NAMES = new Set([
+    'docs-kit:doc-mirrors',
+    'docs-kit:blog-mirrors',
+    'docs-kit:llms'
+])
 
 /** Factory for the Vite plugin. */
 export function llmsFullPlugin(userOptions: LlmsFullOptions): Plugin {
     const opts = resolveOptions(userOptions)
     let mirrorsAbs = resolvePath(opts.root, opts.mirrorsDir)
     let comparisonMirrorsAbs = resolvePath(opts.root, opts.comparisonMirrorsDir)
+    let blogMirrorsAbs = resolvePath(opts.root, opts.blogMirrorsDir)
     let outputAbs = resolvePath(opts.root, opts.output)
     let prependAbs = opts.prepend ? resolvePath(opts.root, opts.prepend) : ''
     let appendAbs = opts.append ? resolvePath(opts.root, opts.append) : ''
 
     async function regenerate(): Promise<boolean> {
         const next = await buildFull(opts)
-        let current = ''
-        if (existsSync(outputAbs)) {
-            try {
-                current = await readFile(outputAbs, 'utf8')
-            } catch {
-                /* fall through and write */
-            }
-        }
-        if (current === next) return false
-        await mkdir(dirname(outputAbs), { recursive: true })
-        await writeFile(outputAbs, next, 'utf8')
-        return true
+        return writeIfChanged(outputAbs, next)
     }
 
     function isWatched(absPath: string): boolean {
         if (absPath.startsWith(mirrorsAbs + sep) && absPath.endsWith('.md')) return true
         if (absPath.startsWith(comparisonMirrorsAbs + sep) && absPath.endsWith('.md')) return true
+        if (absPath.startsWith(blogMirrorsAbs + sep) && absPath.endsWith('.md')) return true
         if (prependAbs && absPath === prependAbs) return true
         if (appendAbs && absPath === appendAbs) return true
         return false
@@ -226,27 +202,56 @@ export function llmsFullPlugin(userOptions: LlmsFullOptions): Plugin {
     return {
         name: 'docs-kit:llms-full',
         configResolved(config) {
+            const plugins = Array.isArray(config.plugins) ? config.plugins : []
+            const selfIndex = plugins.findIndex((p) => p?.name === 'docs-kit:llms-full')
+            if (selfIndex !== -1) {
+                const misordered = plugins.some(
+                    (p, idx) =>
+                        idx > selfIndex &&
+                        p?.name !== undefined &&
+                        PREREQUISITE_PLUGIN_NAMES.has(p.name)
+                )
+                if (misordered) {
+                    console.warn(
+                        '[docs-kit:llms-full] Register llmsFullPlugin AFTER docMirrorsPlugin, blogMirrorsPlugin, and llmsPlugin so all mirrors exist during buildStart.'
+                    )
+                }
+            }
+
             if (userOptions.root !== undefined) return
             opts.root = config.root
             mirrorsAbs = resolvePath(config.root, opts.mirrorsDir)
             comparisonMirrorsAbs = resolvePath(config.root, opts.comparisonMirrorsDir)
+            blogMirrorsAbs = resolvePath(config.root, opts.blogMirrorsDir)
             outputAbs = resolvePath(config.root, opts.output)
             prependAbs = opts.prepend ? resolvePath(config.root, opts.prepend) : ''
             appendAbs = opts.append ? resolvePath(config.root, opts.append) : ''
         },
         async buildStart() {
+            if (isVitest() && !opts.runInVitest) return
             await regenerate()
         },
         configureServer(server: ViteDevServer) {
             server.watcher.add(mirrorsAbs)
             server.watcher.add(comparisonMirrorsAbs)
+            server.watcher.add(blogMirrorsAbs)
             if (prependAbs) server.watcher.add(prependAbs)
             if (appendAbs) server.watcher.add(appendAbs)
 
-            const onEvent = async (file: string) => {
+            let watchQueue: Promise<void> = Promise.resolve()
+            const onEvent = (file: string) => {
                 const abs = resolvePath(file)
                 if (!isWatched(abs)) return
-                await regenerate()
+                watchQueue = watchQueue.then(async () => {
+                    try {
+                        await regenerate()
+                    } catch (err) {
+                        console.warn(
+                            `[docs-kit:llms-full] Failed to regenerate after change to ${abs}:`,
+                            err
+                        )
+                    }
+                })
             }
             server.watcher.on('add', onEvent)
             server.watcher.on('change', onEvent)
