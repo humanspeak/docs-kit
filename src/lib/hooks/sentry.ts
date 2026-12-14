@@ -3,6 +3,10 @@ import type { Handle } from '@sveltejs/kit/hooks'
 export interface SentryConfig {
     dsn: string | undefined
     environment?: string
+    /**
+     * Whether to send default PII (visitor IP addresses, cookies, request headers) to Sentry.
+     * Opt-in: defaults to `false` so public docs sites do not ship visitor PII by default.
+     */
     sendDefaultPii?: boolean
     tracesSampleRate?: number
     enableLogs?: boolean
@@ -89,7 +93,7 @@ export const createSentryHandle = (
         initCloudflareSentryHandle({
             environment: config.environment ?? 'local',
             dsn: config.dsn,
-            sendDefaultPii: config.sendDefaultPii ?? true,
+            sendDefaultPii: config.sendDefaultPii ?? false,
             tracesSampleRate: config.tracesSampleRate ?? 1.0,
             enableLogs: config.enableLogs ?? true
         }),

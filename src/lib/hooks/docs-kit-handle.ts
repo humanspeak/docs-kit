@@ -1,10 +1,12 @@
 import { sequence, type Handle } from '@sveltejs/kit/hooks'
 
-import { createJsonLdCspHandle } from './json-ld-csp.js'
+import { createJsonLdCspHandle, type JsonLdCspOptions } from './json-ld-csp.js'
 import { createSecurityHeadersHandle } from './security-headers.js'
 import { createSentryHandle, type SentryConfig } from './sentry.js'
 
 export interface DocsKitHandleOptions {
+    /** Optional CSP hash allowlist options passed to `createJsonLdCspHandle`. */
+    csp?: JsonLdCspOptions
     /** Sentry config. Omit to skip Sentry integration. */
     sentry?: {
         config: SentryConfig
@@ -19,7 +21,7 @@ export interface DocsKitHandleOptions {
 
 /**
  * Creates a single composed handle with all standard docs-kit middleware:
- * 1. JSON-LD CSP hashing (first, wraps full pipeline)
+ * 1. CSP script-hash allowlist handle (first, wraps full pipeline; no-op by default)
  * 2. Security headers
  * 3. Sentry (optional)
  * 4. Any extra handles
@@ -44,7 +46,7 @@ export interface DocsKitHandleOptions {
  * ```
  */
 export const createDocsKitHandle = (options?: DocsKitHandleOptions): Handle => {
-    const handles: Handle[] = [createJsonLdCspHandle(), createSecurityHeadersHandle()]
+    const handles: Handle[] = [createJsonLdCspHandle(options?.csp), createSecurityHeadersHandle()]
 
     if (options?.sentry) {
         const { config, initCloudflareSentryHandle, sentryHandle } = options.sentry
