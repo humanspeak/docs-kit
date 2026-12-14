@@ -1,0 +1,17 @@
+{
+    "actions/checkout": "v7",
+    "actions/setup-node": "v7",
+    "actions/upload-artifact": "v7",
+    "actions/cache": "v6",
+    "actions/github-script": "v9",
+    "actions/stale": "v11",
+    "pnpm/action-setup": "v6",
+    "peter-evans/create-pull-request": "v8",
+    "trunk-io/trunk-action": "v2",
+    "trunk-io/analytics-uploader": "v3",
+    "github/codeql-action/init": "v4",
+    "github/codeql-action/analyze": "v4",
+    "crazy-max/ghaction-import-gpg": "v7",
+    "coverallsapp/github-action": "v2",
+    "cloudflare/wrangler-action": "v4"
+}
