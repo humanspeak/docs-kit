@@ -37,8 +37,23 @@ function escapeXml(value: string): string {
 
 function getDefaultPriority(route: string): string {
     if (route === '/') return '1.0'
-    if (route === '/docs/getting-started' || route.startsWith('/docs/api/')) return '0.9'
-    if (route.startsWith('/docs/')) return '0.8'
+    if (
+        route === '/docs' ||
+        route === '/docs/getting-started' ||
+        route === '/docs/getting-started/overview' ||
+        route.startsWith('/docs/api/')
+    ) {
+        return '0.9'
+    }
+    if (
+        route.startsWith('/docs/') ||
+        route === '/compare' ||
+        route.startsWith('/compare/') ||
+        route === '/blog' ||
+        route.startsWith('/blog/')
+    ) {
+        return '0.8'
+    }
     if (route.startsWith('/examples')) return '0.7'
     return '0.5'
 }
