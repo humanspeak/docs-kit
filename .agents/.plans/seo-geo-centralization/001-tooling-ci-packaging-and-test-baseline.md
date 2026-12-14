@@ -13,6 +13,8 @@
 > mismatch, treat it as a STOP condition.
 >
 > **Important branch note**: Ensure your worktree branches from `origin/main` (`1432451`, tag `2026.10.1`), NOT a stale local `main` at `b67e272`. Verify with `git merge-base --is-ancestor 1432451 HEAD`.
+>
+> **Revision 2026-12-14**: Updated Step 2 `"lint"` / `"lint:fix"` scripts to `"trunk check"` and `"trunk fmt && trunk check --fix"` (matching `.husky/pre-commit` and `.trunk/trunk.yaml`), because raw `prettier --check .` conflicts with Trunk's Prettier version and flags out-of-scope `pnpm-lock.yaml`, `.agents/`, and `.svelte` files.
 
 ## Status
 
@@ -109,7 +111,7 @@ In `package.json`:
    `"test": "pnpm run build && node --test 'src/lib/**/*.test.mjs'"`
    (or `"pnpm run build && node --test $(find src/lib -name '*.test.mjs' | sort)"` if Node 22 on CI needs non-glob expansion — test with `node --test 'src/lib/**/*.test.mjs'` on Node 22/24; Node 22+ supports recursive globs when quoted or via `--test` globbing; verify it runs all 7 existing `*.test.mjs` files!).
 2. Standardize all script calls on `pnpm run` (replace `npm run format` and `npm run build` in `lint:fix`, `prepublishOnly`, `prepare`).
-3. Because `.trunk/trunk.yaml` is the repo's lint authority and no `eslint.config.*` exists, remove the 9 dead ESLint devDependencies (`@eslint/compat`, `@eslint/js`, `@typescript-eslint/eslint-plugin`, `@typescript-eslint/parser`, `eslint`, `eslint-config-prettier`, `eslint-plugin-svelte`, `globals`, `typescript-eslint`) and change `"lint"` to `"prettier --check ."` and `"lint:fix"` to `"prettier --write ."` (matching Prettier-only fallback alongside `trunk check`).
+3. Because `.trunk/trunk.yaml` and `.husky/pre-commit` are the repo's lint authority and no `eslint.config.*` exists, remove the 9 dead ESLint devDependencies (`@eslint/compat`, `@eslint/js`, `@typescript-eslint/eslint-plugin`, `@typescript-eslint/parser`, `eslint`, `eslint-config-prettier`, `eslint-plugin-svelte`, `globals`, `typescript-eslint`) and change `"lint"` to `"trunk check"` and `"lint:fix"` to `"trunk fmt && trunk check --fix"`.
 4. Remove the broken `"./scripts/generate-sitemap-manifest"` export block from `package.json` `exports`, and delete `src/lib/scripts/generate-sitemap-manifest.mjs`.
 5. In `peerDependencies` / `peerDependenciesMeta`:
     - Set `"@humanspeak/svelte-markdown": { "optional": false }` (since `ExampleV2` statically imports it from the root barrel).
