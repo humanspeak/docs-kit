@@ -58,11 +58,15 @@ interface RegistryVersionRecord {
 
 const DEFAULT_TIMEOUT_MS = 4000
 
-const fetchWithTimeout = async (url: string, timeoutMs: number): Promise<Response> => {
+const fetchWithTimeout = async (
+    url: string,
+    timeoutMs: number,
+    init?: RequestInit
+): Promise<Response> => {
     const ctrl = new AbortController()
     const t = setTimeout(() => ctrl.abort(), timeoutMs)
     try {
-        return await fetch(url, { signal: ctrl.signal })
+        return await fetch(url, { ...init, signal: ctrl.signal })
     } finally {
         clearTimeout(t)
     }
@@ -104,12 +108,18 @@ export const fetchPackageStats = async (
         const dist = record.dist
         let tarballBytes: number | null = null
         if (dist?.tarball) {
+            let head: Response | undefined
             try {
-                const head = await fetchWithTimeout(dist.tarball, timeoutMs)
+                head = await fetchWithTimeout(dist.tarball, timeoutMs, { method: 'HEAD' })
                 const len = head.headers.get('content-length')
-                if (head.ok && len) tarballBytes = Number(len)
+                if (head.ok && len !== null && len.trim() !== '') {
+                    const parsed = Number(len)
+                    tarballBytes = Number.isFinite(parsed) && parsed >= 0 ? parsed : null
+                }
             } catch {
                 /* tarball HEAD is optional — fall back to null */
+            } finally {
+                await head?.body?.cancel().catch(() => {})
             }
         }
         return {
@@ -173,9 +183,12 @@ interface CacheEntry {
  */
 export const createPackageStatsLoad = (opts: PackageStatsLoadOptions) => {
     const ttlMs = opts.ttlMs ?? 60 * 60 * 1000
+    const maxAgeSec = Math.max(0, Math.floor(ttlMs / 1000))
+    const fallbackMaxAgeSec = Math.min(60, maxAgeSec)
     const versionOrTag = opts.versionOrTag ?? 'latest'
 
     let memo: CacheEntry | null = null
+    let inFlight: Promise<PackageStats | null> | null = null
 
     const fallback = (): PackageStats => ({
         name: opts.pkg.name,
@@ -186,20 +199,34 @@ export const createPackageStatsLoad = (opts: PackageStatsLoadOptions) => {
     })
 
     return async (event: Pick<ServerLoadEvent, 'setHeaders'>) => {
-        event.setHeaders({
-            'cache-control': `public, max-age=${ttlMs / 1000}, s-maxage=${ttlMs / 1000}`
-        })
-
         if (memo && Date.now() - memo.fetchedAt < ttlMs) {
+            event.setHeaders({
+                'cache-control': `public, max-age=${maxAgeSec}, s-maxage=${maxAgeSec}`
+            })
             return { packageStats: memo.data }
         }
 
-        const fresh = await fetchPackageStats(opts.pkg.name, versionOrTag, {
-            timeoutMs: opts.timeoutMs,
-            registryBase: opts.registryBase
+        if (!inFlight) {
+            inFlight = fetchPackageStats(opts.pkg.name, versionOrTag, {
+                timeoutMs: opts.timeoutMs,
+                registryBase: opts.registryBase
+            }).finally(() => {
+                inFlight = null
+            })
+        }
+
+        const fresh = await inFlight
+        if (fresh !== null) {
+            memo = { fetchedAt: Date.now(), data: fresh }
+            event.setHeaders({
+                'cache-control': `public, max-age=${maxAgeSec}, s-maxage=${maxAgeSec}`
+            })
+            return { packageStats: fresh }
+        }
+
+        event.setHeaders({
+            'cache-control': `public, max-age=${fallbackMaxAgeSec}, s-maxage=${fallbackMaxAgeSec}`
         })
-        const data = fresh ?? fallback()
-        memo = { fetchedAt: Date.now(), data }
-        return { packageStats: data }
+        return { packageStats: fallback() }
     }
 }

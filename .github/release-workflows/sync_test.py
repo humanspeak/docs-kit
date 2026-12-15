@@ -1,6 +1,7 @@
 """Offline sync regressions for manager variants, trigger policies, and workflow drift."""
 import importlib.util
 import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -220,6 +221,155 @@ class SyncTests(unittest.TestCase):
                 sync.sync(target, 'a' * 40)
             self.assertFalse((target / '.github/scripts').exists())
             self.assertIn('Unexpected versioning', workflow.read_text())
+
+    def test_docs_kit_workflows_and_templates_use_canonical_action_version_tags(self):
+        versions_path = sync.SOURCE / '.github/release-workflows/action-versions.json'
+        self.assertTrue(versions_path.exists(), 'Missing .github/release-workflows/action-versions.json')
+        versions = json.loads(versions_path.read_text())
+        for action, tag in versions.items():
+            self.assertRegex(tag, r'^v\d+\.\d+\.\d+$' if action == 'trunk-io/trunk-action' else r'^v\d+$')
+            self.assertNotRegex(tag, r'^[0-9a-f]{40}$', f'Commit SHA forbidden for {action}')
+
+        workflow_files = sorted(
+            list((sync.SOURCE / '.github/workflows').glob('*.yml'))
+            + list((sync.SOURCE / '.github/workflows').glob('*.yaml'))
+            + list((sync.SOURCE / '.github/release-workflows/templates').glob('*.yml'))
+        )
+        self.assertTrue(workflow_files)
+        uses_pattern = re.compile(r'^\s*(?:-\s+)?uses:\s+[\'"]?([^@\s\'"]+)@([^\s#\'"]+)[\'"]?(.*)$')
+        for path in workflow_files:
+            text = path.read_text()
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                match = uses_pattern.match(line)
+                if not match:
+                    continue
+                action, ref, trailing = match.groups()
+                self.assertNotRegex(
+                    ref,
+                    r'^[0-9a-f]{40}$',
+                    f'{path.relative_to(sync.SOURCE)}:{lineno} must use version tag, not commit SHA',
+                )
+                self.assertIn(
+                    action,
+                    versions,
+                    f'{path.relative_to(sync.SOURCE)}:{lineno} uses untracked action {action}',
+                )
+                self.assertEqual(
+                    ref,
+                    versions[action],
+                    f'{path.relative_to(sync.SOURCE)}:{lineno} uses {action}@{ref}, expected @{versions[action]}',
+                )
+                self.assertIn(
+                    'zizmor: ignore[unpinned-uses]',
+                    trailing,
+                    f'{path.relative_to(sync.SOURCE)}:{lineno} missing zizmor ignore comment',
+                )
+
+    def test_docs_kit_run_tests_does_not_build_twice(self):
+        run_tests = (sync.SOURCE / '.github/workflows/run-tests.yml').read_text()
+        self.assertNotIn('pnpm run build\n', run_tests)
+        self.assertIn('pnpm run test', run_tests)
+
+    def test_sync_shared_workflows_and_action_upgrades_are_idempotent_and_detect_drift(self):
+        with tempfile.TemporaryDirectory(prefix='release-shared-') as directory:
+            target = Path(directory)
+            (target / '.github/workflows').mkdir(parents=True)
+            (target / '.github/release-policy.json').write_text(json.dumps(self.policy()))
+            (target / '.github/workflows/npm-publish.yml').write_text(legacy())
+            stale_trunk = (
+                'name: Trunk\n'
+                'on: [pull_request]\n'
+                'jobs:\n'
+                '    check:\n'
+                '        runs-on: ubuntu-latest\n'
+                '        steps:\n'
+                '            - uses: actions/checkout@v6\n'
+                '            - uses: trunk-io/trunk-action@v1 # zizmor: ignore[unpinned-uses]\n'
+            )
+            (target / '.github/workflows/trunk-check.yaml').write_text(stale_trunk)
+
+            sync.sync(target, 'a' * 40, sync_shared_workflows=True, sync_actions=True)
+
+            shared_names = [
+                'prune-closed-plans.yml',
+                'stale-pr.yml',
+                'cache-cleanup.yml',
+                'codeql.yml',
+            ]
+            provenance = json.loads((target / '.github/release-source.json').read_text())
+            for name in shared_names:
+                synced_path = target / '.github/workflows' / name
+                self.assertTrue(synced_path.exists(), f'Expected synced {name}')
+                content = synced_path.read_text()
+                self.assertTrue(
+                    content.startswith('# Shared workflow managed by humanspeak/docs-kit .github/release-workflows/sync.py\n')
+                )
+                self.assertIn(f'.github/workflows/{name}', provenance['files'])
+
+            upgraded_trunk = (target / '.github/workflows/trunk-check.yaml').read_text()
+            self.assertIn('actions/checkout@v7 # zizmor: ignore[unpinned-uses]', upgraded_trunk)
+            self.assertIn('trunk-io/trunk-action@v2.0.0 # zizmor: ignore[unpinned-uses]', upgraded_trunk)
+            self.assertNotIn('actions/checkout@v6', upgraded_trunk)
+            self.assertNotIn('trunk-io/trunk-action@v1', upgraded_trunk)
+            self.assertNotRegex(upgraded_trunk, r'uses: [^\s]+@[0-9a-f]{40}')
+
+            self.assertEqual(
+                sync.sync(target, 'a' * 40, check=True, sync_shared_workflows=True, sync_actions=True),
+                [],
+            )
+
+            # Drift on a synced hygiene workflow is detected.
+            stale_pr = target / '.github/workflows/stale-pr.yml'
+            stale_pr.write_text(stale_pr.read_text().replace('days-before-pr-stale: 30', 'days-before-pr-stale: 14'))
+            with self.assertRaisesRegex(ValueError, 'Release source drift'):
+                sync.sync(target, 'a' * 40, check=True, sync_shared_workflows=True, sync_actions=True)
+            sync.sync(target, 'a' * 40, sync_shared_workflows=True, sync_actions=True)
+
+            # Drift on an action version in a consumer workflow is detected.
+            (target / '.github/workflows/trunk-check.yaml').write_text(
+                upgraded_trunk.replace('trunk-io/trunk-action@v2.0.0', 'trunk-io/trunk-action@v1')
+            )
+            with self.assertRaisesRegex(ValueError, 'Release source drift'):
+                sync.sync(target, 'a' * 40, check=True, sync_shared_workflows=True, sync_actions=True)
+
+    def test_prune_closed_plans_targets_main_and_checks_skip_publish_label(self):
+        installed = sync.SOURCE / '.github/workflows/prune-closed-plans.yml'
+        template = sync.SOURCE / '.github/release-workflows/templates/prune-closed-plans.yml'
+        self.assertTrue(installed.exists(), 'Missing .github/workflows/prune-closed-plans.yml')
+        self.assertTrue(template.exists(), 'Missing .github/release-workflows/templates/prune-closed-plans.yml')
+        text = installed.read_text()
+        self.assertEqual(text, template.read_text())
+        self.assertIn('ref: main', text)
+        self.assertIn('base: main', text)
+        self.assertNotIn('staging', text)
+        self.assertIn('issues: read', text)
+        self.assertIn('contents: write', text)
+        self.assertIn('pull-requests: write', text)
+        self.assertIn('gh api "repos/${REPO}/labels/skip-publish"', text)
+        self.assertIn('labels: ${{ steps.check_label.outputs.labels }}', text)
+        self.assertIn('peter-evans/create-pull-request@v8 # zizmor: ignore[unpinned-uses]', text)
+        self.assertIn('sign-commits: true', text)
+
+    def test_normalize_action_versions_replaces_shas_and_preserves_comments(self):
+        sample = (
+            'steps:\n'
+            '    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pinned\n'
+            '    - uses: pnpm/action-setup@v4\n'
+            '    - uses: trunk-io/analytics-uploader@main # zizmor: ignore[unpinned-uses]\n'
+            '    - uses: custom-org/private-action@v1\n'
+            '    - uses: ./.github/actions/local\n'
+        )
+        normalized = sync.normalize_action_versions(sample)
+        self.assertIn('actions/checkout@v7 # zizmor: ignore[unpinned-uses] -- pinned', normalized)
+        self.assertIn('pnpm/action-setup@v6 # zizmor: ignore[unpinned-uses]', normalized)
+        self.assertIn('trunk-io/analytics-uploader@v3 # zizmor: ignore[unpinned-uses]', normalized)
+        self.assertIn('custom-org/private-action@v1', normalized)
+        self.assertIn('./.github/actions/local', normalized)
+        self.assertNotRegex(normalized, r'uses: [^\s]+@[0-9a-f]{40}')
+        self.assertEqual(sync.normalize_action_versions(normalized), normalized)
+
+    def test_docs_kit_self_sync_has_zero_drift(self):
+        self.assertEqual(sync.sync(sync.SOURCE, 'a' * 40, check=True), [])
 
 
 if __name__ == '__main__':

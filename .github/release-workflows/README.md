@@ -20,6 +20,15 @@ python3 .github/release-workflows/sync.py /path/to/consumer --revision SOURCE_CO
 python3 .github/release-workflows/sync.py /path/to/consumer --revision SOURCE_COMMIT_SHA --check
 ```
 
+To also sync shared hygiene workflows (`prune-closed-plans.yml`, `stale-pr.yml`,
+`cache-cleanup.yml`, `codeql.yml`) and normalize GitHub Action `uses:` references
+to the canonical version tags in `action-versions.json`:
+
+```sh
+python3 .github/release-workflows/sync.py /path/to/consumer --revision SOURCE_COMMIT_SHA --sync-shared-workflows --sync-actions
+python3 .github/release-workflows/sync.py /path/to/consumer --revision SOURCE_COMMIT_SHA --sync-shared-workflows --sync-actions --check
+```
+
 `--revision` must be the full 40-character SHA of the source checkout. The tool
 vendors dependency-free helpers, adapts workflow fragments, and records hashes
 of the resulting scripts and workflows in `.github/release-source.json`.
@@ -36,6 +45,44 @@ and are checked by the offline integration suite.
 There is no runtime dependency on an unmerged source branch. Review consumer
 changes and their checks, commit them, and open PRs labeled `skip-publish`.
 Do not publish, merge, deploy, or dispatch a live release as part of syncing.
+
+## Action versions and shared hygiene workflows
+
+`.github/release-workflows/action-versions.json` is the single source of truth
+for GitHub Action versions across `docs-kit` and its consumer repositories.
+
+- Use a full release tag for Trunk because it publishes no floating major tag.
+  Use major tags for all other actions. Pair each tag with
+  `# zizmor: ignore[unpinned-uses]` and avoid commit SHAs.
+- **`--sync-actions`** (alias `--upgrade-actions`): Normalizes any tracked
+  `uses: <action>@<ref>` line across synced and existing consumer workflows
+  under `.github/workflows/*.{yml,yaml}` to the canonical version tag in
+  `action-versions.json`, preserving or adding `# zizmor: ignore[unpinned-uses]`.
+- **`--sync-shared-workflows`** (alias `--include-shared-workflows`): Installs
+  and hash-tracks the shared hygiene templates from `templates/` into the
+  target repository's `.github/workflows/` directory with the managed header
+  comment:
+    - `prune-closed-plans.yml`: Weekly cleanup of `.agents/.plans-closed/*/`
+      batches older than 30 days on `main`, opening a signed PR via
+      `peter-evans/create-pull-request@v8`. Before opening the PR, a `check_label`
+      step queries `gh api "repos/${REPO}/labels/skip-publish"` and automatically
+      attaches `skip-publish` whenever that label exists on the repository so
+      merging cleanup PRs never triggers a spurious npm release (while remaining
+      a clean no-op on repos without that label).
+    - `stale-pr.yml`: Marks PRs stale after 30 days and closes after 5 days via
+      `actions/stale@v11` (exempting `no-stale,security,dependencies`).
+    - `cache-cleanup.yml`: Monthly GitHub Actions cache cleanup on `main` with
+      `permissions: actions: write`.
+    - `codeql.yml`: Weekly + push/PR CodeQL analysis (`javascript-typescript`)
+      via `github/codeql-action/{init,analyze}@v4`.
+- `templates/trunk-check.yml` is provided as a minimal standalone baseline
+  using `trunk-io/trunk-action@v2.0.0`; existing consumers keep their local
+  `trunk-check.{yml,yaml}` filename and receive version upgrades via
+  `--sync-actions`.
+
+When bumping any GitHub Action version in the future, update
+`action-versions.json`, refresh templates, and re-run `sync.py` with
+`--sync-shared-workflows --sync-actions`.
 
 ## Repository policy
 

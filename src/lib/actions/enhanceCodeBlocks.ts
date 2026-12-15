@@ -32,14 +32,29 @@ const buildSvgEl = (markup: string): SVGElement => {
 }
 
 /**
+ * Decodes a base64-encoded UTF-8 string. Returns `null` if the input is not
+ * valid Base64 or cannot be decoded, rather than throwing or corrupting
+ * multi-byte UTF-8 sequences via Latin-1 `atob()`.
+ */
+export const decodeBase64Utf8 = (encoded: string): string | null => {
+    try {
+        const binary = atob(encoded)
+        const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0))
+        return new TextDecoder().decode(bytes)
+    } catch {
+        return null
+    }
+}
+
+/**
  * Extracts the copyable source code from a Shiki code block. Prefers the
  * base64-encoded `data-code` attribute (set at build time by mdsvex), falling
  * back to the `<pre>` element's text content for runtime-highlighted blocks.
  */
 const getCode = (block: HTMLElement): string => {
     const encoded = block.dataset.code
-    if (encoded) return atob(encoded)
-    return block.querySelector('pre')?.textContent ?? ''
+    const decoded = encoded ? decodeBase64Utf8(encoded) : null
+    return decoded ?? block.querySelector('pre')?.textContent ?? ''
 }
 
 /**
@@ -69,7 +84,7 @@ const wireMotion = (
     btn: HTMLButtonElement,
     iconCopy: SVGElement,
     iconCheck: SVGElement
-): { scheduleReset: (delay: number) => void } => {
+): { scheduleReset: (delay: number) => void; dispose: () => void } => {
     // Initial state: copy icon visible, check hidden + scaled down.
     iconCopy.style.transformOrigin = 'center'
     iconCheck.style.transformOrigin = 'center'
@@ -79,7 +94,7 @@ const wireMotion = (
 
     // Spring lift on hover, snap back on leave.
     const hoverSpring = { type: 'spring' as const, stiffness: 500, damping: 22 }
-    hover(btn, () => {
+    const stopHover = hover(btn, () => {
         animate(btn, { scale: 1.12 }, hoverSpring)
         return () => {
             animate(btn, { scale: 1 }, hoverSpring)
@@ -88,7 +103,7 @@ const wireMotion = (
 
     // Tap-down compress, springy release. Returning a cleanup from `press`
     // gives us a true "down -> up" pair instead of two unrelated events.
-    press(btn, () => {
+    const stopPress = press(btn, () => {
         animate(btn, { scale: 0.92 }, { duration: 0.08 })
         return () => {
             animate(btn, { scale: 1.12 }, { type: 'spring' as const, stiffness: 600, damping: 18 })
@@ -96,6 +111,7 @@ const wireMotion = (
     })
 
     let resetTimer: ReturnType<typeof setTimeout> | null = null
+    let disposed = false
 
     const reset = () => {
         if (resetTimer) {
@@ -112,8 +128,18 @@ const wireMotion = (
          *  scheduled reset so rapid double-clicks restart the success window
          *  from the most recent click instead of expiring on the first one. */
         scheduleReset: (delay: number) => {
+            if (disposed) return
             if (resetTimer) clearTimeout(resetTimer)
             resetTimer = setTimeout(reset, delay)
+        },
+        dispose: () => {
+            disposed = true
+            if (resetTimer) {
+                clearTimeout(resetTimer)
+                resetTimer = null
+            }
+            stopHover()
+            stopPress()
         }
     }
 }
@@ -133,7 +159,7 @@ const playCopySuccess = (btn: HTMLButtonElement, iconCopy: SVGElement, iconCheck
  * Scans a container for un-enhanced Shiki code blocks and injects a header bar
  * with a language label and copy-to-clipboard button into each one.
  */
-const enhance = (container: HTMLElement) => {
+const enhance = (container: HTMLElement, cleanups: Array<() => void>) => {
     const blocks = container.querySelectorAll<HTMLElement>('.shiki-container:not(.code-enhanced)')
 
     for (const block of blocks) {
@@ -151,6 +177,7 @@ const enhance = (container: HTMLElement) => {
         langSpan.textContent = label
 
         const copyBtn = document.createElement('button')
+        copyBtn.type = 'button'
         copyBtn.className = 'code-block-copy'
         copyBtn.setAttribute('aria-label', 'Copy code')
 
@@ -161,19 +188,26 @@ const enhance = (container: HTMLElement) => {
 
         const motionHandle = wireMotion(copyBtn, iconCopy, iconCheck)
 
-        copyBtn.addEventListener('click', () => {
+        const onClick = async () => {
             const code = getCode(block)
             if (!code) return
-            playCopySuccess(copyBtn, iconCopy, iconCheck)
-            // Hold the success state ~2s. `scheduleReset` clears any
-            // prior pending timer so a second click inside the window
-            // restarts the countdown from now, rather than letting the
-            // first click's reset snap the icon back early.
-            motionHandle.scheduleReset(2000)
-            navigator.clipboard?.writeText(code).catch(() => {
+            if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return
+            try {
+                await navigator.clipboard.writeText(code)
+                playCopySuccess(copyBtn, iconCopy, iconCheck)
+                // Hold the success state ~2s. `scheduleReset` clears any
+                // prior pending timer so a second click inside the window
+                // restarts the countdown from now, rather than letting the
+                // first click's reset snap the icon back early.
+                motionHandle.scheduleReset(2000)
+            } catch {
                 /* clipboard blocked — fail quiet, the user can select + copy */
-            })
-        })
+            }
+        }
+
+        copyBtn.addEventListener('click', onClick)
+        cleanups.push(() => copyBtn.removeEventListener('click', onClick))
+        cleanups.push(motionHandle.dispose)
 
         header.appendChild(langSpan)
         header.appendChild(copyBtn)
@@ -187,15 +221,15 @@ const enhance = (container: HTMLElement) => {
  * for new code blocks added by SvelteKit client-side navigations.
  */
 export const enhanceCodeBlocks = (node: HTMLElement) => {
-    enhance(node)
+    const cleanups: Array<() => void> = []
+    enhance(node, cleanups)
 
-    let pending = false
+    let rafId: number | null = null
     const observer = new MutationObserver(() => {
-        if (pending) return
-        pending = true
-        requestAnimationFrame(() => {
-            pending = false
-            enhance(node)
+        if (rafId !== null) return
+        rafId = requestAnimationFrame(() => {
+            rafId = null
+            enhance(node, cleanups)
         })
     })
 
@@ -204,6 +238,14 @@ export const enhanceCodeBlocks = (node: HTMLElement) => {
     return {
         destroy: () => {
             observer.disconnect()
+            if (rafId !== null) {
+                cancelAnimationFrame(rafId)
+                rafId = null
+            }
+            for (const cleanup of cleanups) {
+                cleanup()
+            }
+            cleanups.length = 0
         }
     }
 }

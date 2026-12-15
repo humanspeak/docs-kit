@@ -10,8 +10,12 @@
    - Title in mono uppercase; body inherits prose styles from context.
 -->
 <script lang="ts">
+    import CircleCheck from '@lucide/svelte/icons/circle-check'
+    import CircleX from '@lucide/svelte/icons/circle-x'
+    import Info from '@lucide/svelte/icons/info'
+    import StickyNote from '@lucide/svelte/icons/sticky-note'
+    import TriangleAlert from '@lucide/svelte/icons/triangle-alert'
     import type { Snippet } from 'svelte'
-    import { CircleX, TriangleAlert, CircleCheck, StickyNote, Info } from '@lucide/svelte'
 
     type Variant = 'info' | 'note' | 'warning' | 'error' | 'success'
 

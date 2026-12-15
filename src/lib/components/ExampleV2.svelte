@@ -147,7 +147,12 @@
     }: Props = $props()
 
     let codeOpen = $state(false)
+    let hasOpenedCode = $state(false)
+    const ensureCodeMounted = () => {
+        hasOpenedCode = true
+    }
     const toggleCode = () => {
+        if (!codeOpen) hasOpenedCode = true
         codeOpen = !codeOpen
     }
 
@@ -269,6 +274,8 @@
                 <MotionButton
                     type="button"
                     onclick={toggleCode}
+                    onpointerenter={ensureCodeMounted}
+                    onfocus={ensureCodeMounted}
                     whileTap={tapScale}
                     whileHover={hoverScale}
                     class={codeOpen ? 'dk-ex-ctrl active' : 'dk-ex-ctrl'}
@@ -347,13 +354,16 @@
                 transition={{ duration: 0.26, ease: [0.16, 1, 0.3, 1] }}
                 style="overflow: hidden;"
                 aria-hidden={!codeOpen}
+                inert={!codeOpen}
             >
                 <div class="dk-ex-code-panel" bind:offsetHeight={codeContentHeight}>
                     <div class="dk-ex-code-panel-head">
                         <span class="lbl">{codeLabel}</span> ·
                         <span class="v">used to build this demo</span>
                     </div>
-                    {@render codeSnippet()}
+                    {#if hasOpenedCode}
+                        {@render codeSnippet()}
+                    {/if}
                 </div>
             </MotionDiv>
         {/if}

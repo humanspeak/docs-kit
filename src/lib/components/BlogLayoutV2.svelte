@@ -51,14 +51,26 @@
          *  post slugs need pretty titles (e.g. "Rendering Agent HTML Safely"
          *  instead of "rendering-agent-html-safely"). */
         breadcrumbResolver?: (pathname: string) => Breadcrumb[]
-        /** Optional content for `<svelte:head>` (e.g. extra meta). The RSS
-         *  alternate link is always emitted. */
+        /** Optional content for `<svelte:head>` (e.g. extra meta). */
         head?: Snippet
+        /** RSS feed URL for `<link rel="alternate" type="application/rss+xml">`.
+         *  Defaults to `'/blog/rss.xml'`. Pass `false` to omit the alternate link
+         *  on sites that do not expose an RSS route. */
+        rssHref?: string | false
         /** Page content. */
         children: Snippet
     }
 
-    const { config, favicon, version, nav, breadcrumbResolver, head, children }: Props = $props()
+    const {
+        config,
+        favicon,
+        version,
+        nav,
+        breadcrumbResolver,
+        head,
+        rssHref = '/blog/rss.xml',
+        children
+    }: Props = $props()
 
     // Default mapping: `/blog` → ["Blog"], `/blog/<slug>` →
     // ["Blog", "<slug>"]. Consumers with prettier titles should pass
@@ -78,7 +90,9 @@
     {#if head}
         {@render head()}
     {/if}
-    <link rel="alternate" type="application/rss+xml" title="{config.name} Blog" href="/blog/rss.xml" />
+    {#if typeof rssHref === 'string' && rssHref.length > 0}
+        <link rel="alternate" type="application/rss+xml" title="{config.name} Blog" href={rssHref} />
+    {/if}
 </svelte:head>
 
 <BrutLayoutV2 {config} {favicon} {version} {nav} breadcrumbResolver={resolver}>

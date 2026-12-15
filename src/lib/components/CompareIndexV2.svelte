@@ -32,6 +32,7 @@
 <script lang="ts">
     import type { Competitor, ComparisonOurs, CompareFooterCta } from '../types/compare.js'
     import { getSeoContext } from '../contexts/seo.js'
+    import { createHumanspeakOrg, escapeHtml, serializeJsonLd } from '../utils/json-ld.js'
     import BrutIndexV2 from './BrutIndexV2.svelte'
 
     interface Props {
@@ -52,13 +53,15 @@
         competitors,
         ours,
         introHtml,
-        getStartedHref = '/docs',
+        getStartedHref,
         examplesHref = '/examples',
         footerCta,
         emitJsonLd = true,
         ogFeatures = ['Feature Matrices', 'Pros & Cons', 'Migration Guides', 'Honest Verdicts'],
         framework = 'svelte 5'
     }: Props = $props()
+
+    const resolvedGetStartedHref = $derived(getStartedHref ?? ours.docsBaseHref ?? '/docs')
 
     const pad2 = (n: number) => String(n).padStart(2, '0')
 
@@ -78,13 +81,27 @@
         seo.ogTagline = 'Honest, side-by-side comparisons.'
         seo.ogFeatures = ogFeatures
         seo.ogSlug = 'compare'
+        seo.markdownHref = '/compare/index.md'
     }
     applySeo()
-    $effect(applySeo)
+    $effect(() => {
+        applySeo()
+        return () => {
+            if (!seo) return
+            seo.title = undefined
+            seo.description = undefined
+            seo.h1 = undefined
+            seo.ogTitle = undefined
+            seo.ogTagline = undefined
+            seo.ogFeatures = undefined
+            seo.ogSlug = undefined
+            seo.markdownHref = undefined
+        }
+    })
 
     const collectionJsonLd = $derived.by(() => {
         if (!emitJsonLd) return ''
-        return JSON.stringify({
+        return serializeJsonLd({
             '@context': 'https://schema.org',
             '@type': 'CollectionPage',
             name: `Compare | ${ours.name} vs Alternatives`,
@@ -101,21 +118,17 @@
                     url: `${ours.url}/compare/${c.slug}`
                 }))
             },
-            publisher: {
-                '@type': 'Organization',
-                name: 'Humanspeak',
-                url: 'https://humanspeak.com'
-            }
+            publisher: createHumanspeakOrg()
         })
     })
 
     const defaultIntro = $derived.by(() => {
         const named = competitors
             .slice(0, 3)
-            .map((c) => `<b>${c.name}</b>`)
+            .map((c) => `<b>${escapeHtml(c.name)}</b>`)
             .join(', ')
         const more = competitors.length > 3 ? ', and more' : ''
-        return `Honest, side-by-side comparisons of <b>${ours.npmPackage}</b> against every major alternative you'd consider — including ${named}${more}. Feature matrices, pros / cons, verdicts. No spin.`
+        return `Honest, side-by-side comparisons of <b>${escapeHtml(ours.npmPackage)}</b> against every major alternative you'd consider — including ${named}${more}. Feature matrices, pros / cons, verdicts. No spin.`
     })
 
     const defaultFooterLabel = $derived.by(() => {
@@ -128,7 +141,7 @@
     const footerBig = $derived({
         prefix: footerCta?.label?.prefix ?? defaultFooterLabel.prefix,
         accent: footerCta?.label?.accent ?? defaultFooterLabel.accent,
-        href: footerCta?.href ?? getStartedHref,
+        href: footerCta?.href ?? resolvedGetStartedHref,
         hint: footerCta?.hint ?? 'install in 30 seconds'
     })
 
@@ -149,7 +162,7 @@
         title: { accent: 'compare', end: '.' },
         subHtml: introHtml ?? defaultIntro,
         ctas: [
-            { label: 'get started ↗', href: getStartedHref, primary: true },
+            { label: 'get started ↗', href: resolvedGetStartedHref, primary: true },
             { label: 'examples', href: examplesHref }
         ]
     })
@@ -175,7 +188,7 @@
     {#snippet head()}
         {#if collectionJsonLd}
             <!-- eslint-disable-next-line svelte/no-at-html-tags -- static JSON-LD, no user input -->
-            {@html `<${'script'} type="application/ld+json">${collectionJsonLd}</${'script'}>`}
+            {@html collectionJsonLd}
         {/if}
     {/snippet}
 </BrutIndexV2>

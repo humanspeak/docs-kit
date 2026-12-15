@@ -6,6 +6,7 @@
  * concerns that can't be solved from inside Svelte components themselves
  * (filesystem scanning, manifest emission, etc.).
  */
+export { blogMirrorsPlugin, type BlogMirrorsOptions } from './blog-mirrors.js'
 export {
     buildComparisonMirrors,
     orderCompetitors,
@@ -18,5 +19,10 @@ export { exampleMirrorsPlugin, type ExampleMirrorsOptions } from './example-mirr
 export { indexNowPlugin, type IndexNowOptions } from './indexnow.js'
 export { llmsFullPlugin, type LlmsFullOptions } from './llms-full.js'
 export { llmsPlugin, type LlmsOptions } from './llms.js'
+export {
+    docsKitVitePlugins,
+    type DocsKitLlmsPresetOptions,
+    type DocsKitVitePluginsOptions
+} from './preset.js'
 export { sitemapManifestPlugin, type SitemapManifestOptions } from './sitemap-manifest.js'
 export { socialCardsPlugin, type PageSeoData, type SocialCardsOptions } from './social-cards.js'

@@ -23,8 +23,16 @@
         const element = document.getElementById(id)
         if (!element) return
         activeHeading = id
-        const top = element.getBoundingClientRect().top + window.scrollY - 20
-        window.scrollTo({ top, behavior: 'smooth' })
+        const container = getScrollContainer(element)
+        if (container instanceof HTMLElement) {
+            const containerRect = container.getBoundingClientRect()
+            const top =
+                container.scrollTop + element.getBoundingClientRect().top - containerRect.top - 20
+            container.scrollTo({ top, behavior: 'smooth' })
+        } else {
+            const top = element.getBoundingClientRect().top + window.scrollY - 20
+            window.scrollTo({ top, behavior: 'smooth' })
+        }
     }
 
     /** Compute the active id without mutating state. */
@@ -79,11 +87,13 @@
 
         // rAF-throttle scroll/resize: at most one layout read per frame.
         let ticking = false
+        let rafId: number | null = null
         const onTick = () => {
             if (ticking) return
             ticking = true
-            requestAnimationFrame(() => {
+            rafId = requestAnimationFrame(() => {
                 ticking = false
+                rafId = null
                 updateActiveHeading()
             })
         }
@@ -92,6 +102,10 @@
         container.addEventListener('scroll', onTick, { passive: true })
         window.addEventListener('resize', onTick, { passive: true })
         return () => {
+            if (rafId !== null) {
+                cancelAnimationFrame(rafId)
+                rafId = null
+            }
             container.removeEventListener('scroll', onTick)
             window.removeEventListener('resize', onTick)
         }

@@ -1,10 +1,21 @@
 import { sequence, type Handle } from '@sveltejs/kit/hooks'
 
-import { createJsonLdCspHandle } from './json-ld-csp.js'
+import { createJsonLdCspHandle, type JsonLdCspOptions } from './json-ld-csp.js'
+import {
+    createMarkdownNegotiationHandle,
+    type MarkdownNegotiationOptions
+} from './markdown-negotiation.js'
 import { createSecurityHeadersHandle } from './security-headers.js'
 import { createSentryHandle, type SentryConfig } from './sentry.js'
 
 export interface DocsKitHandleOptions {
+    /** Optional CSP hash allowlist options passed to `createJsonLdCspHandle`. */
+    csp?: JsonLdCspOptions
+    /**
+     * Opt-in `Accept: text/markdown` content negotiation and alternate `Link` header middleware.
+     * Defaults to `false` so CDN cache behavior never changes silently on upgrade.
+     */
+    markdownNegotiation?: boolean | MarkdownNegotiationOptions
     /** Sentry config. Omit to skip Sentry integration. */
     sentry?: {
         config: SentryConfig
@@ -19,10 +30,11 @@ export interface DocsKitHandleOptions {
 
 /**
  * Creates a single composed handle with all standard docs-kit middleware:
- * 1. JSON-LD CSP hashing (first, wraps full pipeline)
+ * 1. CSP script-hash allowlist handle (first, wraps full pipeline; no-op by default)
  * 2. Security headers
- * 3. Sentry (optional)
- * 4. Any extra handles
+ * 3. Markdown content negotiation (opt-in, off by default)
+ * 4. Sentry (optional)
+ * 5. Any extra handles
  *
  * Usage (minimal):
  * ```ts
@@ -44,7 +56,13 @@ export interface DocsKitHandleOptions {
  * ```
  */
 export const createDocsKitHandle = (options?: DocsKitHandleOptions): Handle => {
-    const handles: Handle[] = [createJsonLdCspHandle(), createSecurityHeadersHandle()]
+    const handles: Handle[] = [createJsonLdCspHandle(options?.csp), createSecurityHeadersHandle()]
+
+    if (options?.markdownNegotiation) {
+        const markdownOptions =
+            options.markdownNegotiation === true ? undefined : options.markdownNegotiation
+        handles.push(createMarkdownNegotiationHandle(markdownOptions))
+    }
 
     if (options?.sentry) {
         const { config, initCloudflareSentryHandle, sentryHandle } = options.sentry

@@ -2,6 +2,7 @@
     import { page } from '$app/state'
     import type { DocsKitConfig } from '../config.js'
     import type { SeoContext } from '../contexts/seo.js'
+    import { createHumanspeakOrg, serializeJsonLd } from '../utils/json-ld.js'
 
     const { seo, config, favicon }: {
         seo: SeoContext
@@ -36,27 +37,23 @@
             : `${siteOrigin}/og-default.png`
     )
 
-    const websiteJsonLd = $derived(
-        `<${'script'} type="application/ld+json">${JSON.stringify({
+    const websiteJsonLd = $derived.by(() => {
+        const sameAs = [
+            // A private repo's URL is a 404 for visitors — omit it.
+            ...(config.hideGithub ? [] : [`https://github.com/${config.repo}`]),
+            ...(config.hideNpm ? [] : [`https://www.npmjs.com/package/${config.npmPackage}`])
+        ]
+        return serializeJsonLd({
             '@context': 'https://schema.org',
             '@type': 'WebSite',
             name: config.name,
             alternateName: config.npmPackage,
             url: config.url,
             description: config.description,
-            publisher: {
-                '@type': 'Organization',
-                name: 'Humanspeak',
-                url: 'https://humanspeak.com',
-                logo: 'https://humanspeak.com/humanspeak.svg'
-            },
-            sameAs: [
-                // A private repo's URL is a 404 for visitors — omit it.
-                ...(config.hideGithub ? [] : [`https://github.com/${config.repo}`]),
-                `https://www.npmjs.com/package/${config.npmPackage}`
-            ]
-        })}</${'script'}>`
-    )
+            publisher: createHumanspeakOrg({ includeLogo: true }),
+            ...(sameAs.length > 0 ? { sameAs } : {})
+        })
+    })
 </script>
 
 <svelte:head>
@@ -67,6 +64,9 @@
     <meta name="description" content={resolvedDescription} />
     <link rel="canonical" href={canonicalUrl} />
     <link rel="alternate" type="text/plain" href="/llms.txt" title="LLM-optimized content" />
+    {#if seo.markdownHref?.startsWith('/') && !seo.markdownHref.startsWith('//')}
+        <link rel="alternate" type="text/markdown" href={seo.markdownHref} title="Markdown mirror" />
+    {/if}
     <meta name="robots" content="index, follow, max-image-preview:large" />
     <meta name="author" content="Humanspeak" />
     <meta name="keywords" content={config.keywords.join(', ')} />
@@ -82,7 +82,7 @@
             ? `${seo.ogTitle} — ${config.name}`
             : `${config.name} — ${config.description}`}
     />
-    <meta property="og:type" content="website" />
+    <meta property="og:type" content={seo.ogType ?? 'website'} />
     <meta property="og:site_name" content={config.name} />
     <meta property="og:url" content={canonicalUrl} />
     <meta name="twitter:card" content="summary_large_image" />

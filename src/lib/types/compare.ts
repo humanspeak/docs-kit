@@ -75,6 +75,8 @@ export interface ComparisonOurs {
     slug: string
     /** Canonical site URL e.g. "https://motion.svelte.page" — used in JSON-LD. */
     url: string
+    /** Default docs landing route, e.g. '/docs' or '/docs/getting-started'. */
+    docsBaseHref?: string
 }
 
 /**

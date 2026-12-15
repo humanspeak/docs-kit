@@ -6,6 +6,7 @@
     import XIcon from '@lucide/svelte/icons/x'
     import type { DocsKitConfig } from '../config.js'
     import { getBreadcrumbContext } from '../contexts/breadcrumb.js'
+    import type { NavLink } from '../types/nav.js'
     import GitHubIcon from './icons/GitHubIcon.svelte'
     import NpmIcon from './icons/NpmIcon.svelte'
     import ThemeToggleV2 from './ThemeToggleV2.svelte'
@@ -35,12 +36,6 @@
      *    Tailwind class dependency, so the breakpoints work regardless of
      *    whether the consumer scans node_modules with their Tailwind setup.
      */
-    interface NavLink {
-        label: string
-        href: string
-        external?: boolean
-    }
-
     const { config, favicon, nav, version }: {
         config: DocsKitConfig
         favicon: string

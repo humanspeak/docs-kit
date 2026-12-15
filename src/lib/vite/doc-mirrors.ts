@@ -40,6 +40,12 @@ import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve as resolvePath, sep } from 'node:path'
 import type { Plugin, ViteDevServer } from 'vite'
 
+const regenerationPromisesKey = Symbol.for('docs-kit:doc-mirrors:regeneration-promises')
+
+interface DocMirrorsGlobal {
+    [regenerationPromisesKey]?: Map<string, Promise<number>>
+}
+
 export interface DocMirrorsOptions {
     /** Public site URL used in source-attribution headers. Required —
      *  the comment + "Source:" link inside each mirror points back at the
@@ -58,6 +64,9 @@ export interface DocMirrorsOptions {
     /** Source page filename. Default `+page.svx`. Override if your docs
      *  use `+page.md` or a custom MDsveX extension. */
     pageFile?: string
+    /** Allow `buildStart` to write mirrors while running under Vitest
+     *  (`process.env.VITEST === 'true'`). Default `false`. */
+    runInVitest?: boolean
 }
 
 interface ResolvedOptions {
@@ -66,6 +75,7 @@ interface ResolvedOptions {
     docsDir: string
     outputDir: string
     pageFile: string
+    runInVitest: boolean
 }
 
 function resolveOptions(opts: DocMirrorsOptions): ResolvedOptions {
@@ -77,7 +87,8 @@ function resolveOptions(opts: DocMirrorsOptions): ResolvedOptions {
         root: opts.root ?? process.cwd(),
         docsDir: opts.docsDir ?? 'src/routes/docs',
         outputDir: opts.outputDir ?? 'static/docs',
-        pageFile: opts.pageFile ?? '+page.svx'
+        pageFile: opts.pageFile ?? '+page.svx',
+        runInVitest: opts.runInVitest ?? false
     }
 }
 
@@ -103,6 +114,14 @@ async function findPageFiles(dir: string, pageFile: string, out: string[] = []):
     return out
 }
 
+/** Route segments below `docsRoot`, stripping SvelteKit `(group)` segments. */
+function relativeRouteSegments(file: string, docsRoot: string, pageFile: string): string[] {
+    const escaped = pageFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const stripRe = new RegExp(`(?:^|/)${escaped}$`, 'i')
+    const rel = toPosix(relative(docsRoot, file)).replace(stripRe, '')
+    return rel.split('/').filter((segment) => segment.length > 0 && !/^\(.+\)$/.test(segment))
+}
+
 /** Map a page file path to its flat output slug. The path is posix-normalised
  *  so the separator math is the same on every host.
  *
@@ -110,27 +129,22 @@ async function findPageFiles(dir: string, pageFile: string, out: string[] = []):
  *  `<docsRoot>/+page.svx`           → `_index`
  */
 function toSlug(file: string, docsRoot: string, pageFile: string): string {
-    const escaped = pageFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const stripRe = new RegExp(`/?${escaped}$`, 'i')
-    const rel = toPosix(file.replace(docsRoot, '')).replace(stripRe, '')
-    if (rel === '' || rel === '/') return '_index'
-    return rel.replace(/^\/+/, '').replace(/\//g, '-')
+    const segments = relativeRouteSegments(file, docsRoot, pageFile)
+    return segments.length === 0 ? '_index' : segments.join('-')
 }
 
 /** Public route path for a page file, e.g. `/docs` or `/docs/api/table`. */
 function toRoutePath(file: string, docsRoot: string, pageFile: string, docsDir: string): string {
-    const escaped = pageFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const stripRe = new RegExp(`/?${escaped}$`, 'i')
-    const rel = toPosix(file.replace(docsRoot, '')).replace(stripRe, '').replace(/^\/+/, '')
-    // Translate `src/routes/docs` → `/docs` (drop the `src/routes` prefix
-    // SvelteKit strips). If the consumer mounted docs elsewhere, mirror
-    // that here.
-    const routePrefix =
-        '/' +
-        toPosix(docsDir)
-            .replace(/^src\/routes\/?/, '')
-            .replace(/^\/+|\/+$/g, '')
-    return rel ? `${routePrefix}/${rel}` : routePrefix
+    const relSegments = relativeRouteSegments(file, docsRoot, pageFile)
+    // Translate `src/routes/docs` → `/docs` (drop the `src/routes` prefix and
+    // any SvelteKit `(group)` segments). If the consumer mounted docs
+    // elsewhere, mirror that here.
+    const prefixSegments = toPosix(docsDir)
+        .replace(/^src\/routes\/?/, '')
+        .split('/')
+        .filter((segment) => segment.length > 0 && !/^\(.+\)$/.test(segment))
+    const allSegments = [...prefixSegments, ...relSegments]
+    return allSegments.length === 0 ? '/' : `/${allSegments.join('/')}`
 }
 
 /** Parse YAML-ish frontmatter (title + description). Intentionally minimal
@@ -253,17 +267,16 @@ function buildMarkdown(args: {
 }
 
 /** Output path (relative to the mirrors dir) for one page: the page's route
- *  below the docs root, plus `.md`.
+ *  below the docs root (excluding SvelteKit `(group)` segments), plus `.md`.
  *
- *  `<docsRoot>/guides/setup/+page.svx` → `guides/setup.md`
- *  `<docsRoot>/overview/+page.svx`     → `overview.md`
- *  `<docsRoot>/+page.svx`              → `index.md`
+ *  `<docsRoot>/guides/setup/+page.svx`    → `guides/setup.md`
+ *  `<docsRoot>/(guides)/intro/+page.svx`  → `intro.md`
+ *  `<docsRoot>/overview/+page.svx`        → `overview.md`
+ *  `<docsRoot>/+page.svx`                 → `index.md`
  */
 function mirrorOutput(file: string, docsRoot: string, pageFile: string): string {
-    const escaped = pageFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const stripRe = new RegExp(`/?${escaped}$`, 'i')
-    const rel = toPosix(file.replace(docsRoot, '')).replace(stripRe, '').replace(/^\/+/, '')
-    return rel === '' ? 'index.md' : `${rel}.md`
+    const segments = relativeRouteSegments(file, docsRoot, pageFile)
+    return segments.length === 0 ? 'index.md' : `${segments.join('/')}.md`
 }
 
 /** Write `next` to `outPath` unless the file already holds it. */
@@ -296,17 +309,59 @@ async function writeMirror(
     return writeIfChanged(join(outputAbs, mirrorOutput(file, docsRoot, opts.pageFile)), next)
 }
 
-/** Wipe + regenerate every mirror. Used at `buildStart` so stale slugs from
- *  deleted/renamed docs don't linger. */
+/** Recursively remove `.md` files under `dir` that are not in `expectedOutputs`,
+ *  leaving unrelated files and directories intact. Removes a subdirectory only
+ *  when pruning stale `.md` files emptied it. */
+async function pruneStaleMirrors(
+    dir: string,
+    outputAbs: string,
+    expectedOutputs: Set<string>
+): Promise<boolean> {
+    let entries
+    try {
+        entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+        return false
+    }
+
+    let prunedAny = false
+    for (const entry of entries) {
+        const full = resolvePath(dir, entry.name)
+        if (entry.isDirectory()) {
+            const childPruned = await pruneStaleMirrors(full, outputAbs, expectedOutputs)
+            if (childPruned) {
+                prunedAny = true
+                try {
+                    const remaining = await readdir(full)
+                    if (remaining.length === 0) {
+                        await rm(full, { recursive: true, force: true })
+                    }
+                } catch {
+                    /* ignore concurrent removal */
+                }
+            }
+        } else if (entry.isFile() && entry.name.endsWith('.md') && !expectedOutputs.has(full)) {
+            await rm(full, { force: true })
+            prunedAny = true
+        }
+    }
+    return prunedAny
+}
+
+/** Write current mirrors first and then prune stale `.md` files so concurrent
+ *  readers (e.g. `llmsPlugin` / `llmsFullPlugin`) never see a wiped output dir. */
 async function regenerateAll(
     opts: ResolvedOptions,
     docsRoot: string,
     outputAbs: string
 ): Promise<number> {
     const files = await findPageFiles(docsRoot, opts.pageFile)
-    await rm(outputAbs, { recursive: true, force: true })
+    const expectedOutputs = new Set(
+        files.map((f) => resolvePath(outputAbs, mirrorOutput(f, docsRoot, opts.pageFile)))
+    )
     await mkdir(outputAbs, { recursive: true })
     await Promise.all(files.map((f) => writeMirror(f, opts, docsRoot, outputAbs)))
+    await pruneStaleMirrors(outputAbs, outputAbs, expectedOutputs)
     return files.length
 }
 
@@ -332,6 +387,24 @@ export function docMirrorsPlugin(userOptions: DocMirrorsOptions): Plugin {
         return absPath.endsWith(sep + opts.pageFile)
     }
 
+    async function regenerateOnce(): Promise<number> {
+        const globalState = globalThis as typeof globalThis & DocMirrorsGlobal
+        const inFlight = globalState[regenerationPromisesKey] ?? new Map<string, Promise<number>>()
+        globalState[regenerationPromisesKey] = inFlight
+
+        const key = JSON.stringify({ root: opts.root, docsAbs, outputAbs })
+        let promise = inFlight.get(key)
+        if (!promise) {
+            promise = regenerateAll(opts, docsAbs, outputAbs).finally(() => {
+                if (inFlight.get(key) === promise) {
+                    inFlight.delete(key)
+                }
+            })
+            inFlight.set(key, promise)
+        }
+        return promise
+    }
+
     return {
         name: 'docs-kit:doc-mirrors',
         configResolved(config) {
@@ -341,41 +414,61 @@ export function docMirrorsPlugin(userOptions: DocMirrorsOptions): Plugin {
             outputAbs = resolvePath(config.root, opts.outputDir)
         },
         async buildStart() {
+            if (process.env.VITEST === 'true' && !opts.runInVitest) return
             // Skip silently when the docs dir doesn't exist — lets the
             // plugin be a safe default in starter templates.
             if (!existsSync(docsAbs)) return
-            await regenerateAll(opts, docsAbs, outputAbs)
+            await regenerateOnce()
         },
         configureServer(server: ViteDevServer) {
             // Watch the docs root so newly-created +page files fire change
             // events even when the watcher hadn't picked them up yet.
-            findPageFiles(docsAbs, opts.pageFile).then((files) => {
-                for (const file of files) server.watcher.add(file)
-                server.watcher.add(docsAbs)
-            })
+            findPageFiles(docsAbs, opts.pageFile)
+                .then((files) => {
+                    for (const file of files) server.watcher.add(file)
+                    server.watcher.add(docsAbs)
+                })
+                .catch((err) => {
+                    console.warn('[docs-kit:doc-mirrors] Failed to scan docs for watcher:', err)
+                })
 
-            const onChange = async (file: string) => {
-                const abs = relative('', file) ? resolvePath(file) : file
-                if (!isWatched(abs)) return
-                const changed = await writeMirror(abs, opts, docsAbs, outputAbs)
-                if (changed) {
-                    // Mirrors are static assets; nothing in the dev module
-                    // graph imports them. A full reload isn't needed —
-                    // the next fetch of the page's `.md` URL will pick up
-                    // the new content directly from disk.
-                }
+            let watchQueue: Promise<void> = Promise.resolve()
+            const enqueue = (task: () => Promise<void>, label: string) => {
+                watchQueue = watchQueue.then(async () => {
+                    try {
+                        await task()
+                    } catch (err) {
+                        console.warn(`[docs-kit:doc-mirrors] Failed to ${label}:`, err)
+                    }
+                })
             }
 
-            const onUnlink = async (file: string) => {
+            const onChange = (file: string) => {
                 const abs = relative('', file) ? resolvePath(file) : file
                 if (!isWatched(abs)) return
-                // Easiest correct path: re-derive the output, delete it.
-                // Faster than a full regenerate and avoids the race
-                // window where a stale mirror survives until the next
-                // restart.
-                await rm(join(outputAbs, mirrorOutput(abs, docsAbs, opts.pageFile)), {
-                    force: true
-                })
+                enqueue(async () => {
+                    const changed = await writeMirror(abs, opts, docsAbs, outputAbs)
+                    if (changed) {
+                        // Mirrors are static assets; nothing in the dev module
+                        // graph imports them. A full reload isn't needed —
+                        // the next fetch of the page's `.md` URL will pick up
+                        // the new content directly from disk.
+                    }
+                }, `update mirror for ${abs}`)
+            }
+
+            const onUnlink = (file: string) => {
+                const abs = relative('', file) ? resolvePath(file) : file
+                if (!isWatched(abs)) return
+                enqueue(async () => {
+                    // Easiest correct path: re-derive the output, delete it.
+                    // Faster than a full regenerate and avoids the race
+                    // window where a stale mirror survives until the next
+                    // restart.
+                    await rm(join(outputAbs, mirrorOutput(abs, docsAbs, opts.pageFile)), {
+                        force: true
+                    })
+                }, `remove mirror for ${abs}`)
             }
 
             server.watcher.on('add', onChange)

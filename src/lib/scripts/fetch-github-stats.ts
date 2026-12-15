@@ -22,7 +22,8 @@ export async function fetchGitHubStats(options: FetchGitHubStatsOptions) {
 
     try {
         const res = await fetch(`https://api.github.com/repos/${repo}`, {
-            headers: { Accept: 'application/vnd.github.v3+json' }
+            headers: { Accept: 'application/vnd.github.v3+json' },
+            signal: AbortSignal.timeout(10_000)
         })
 
         if (!res.ok) {
@@ -31,6 +32,13 @@ export async function fetchGitHubStats(options: FetchGitHubStatsOptions) {
         }
 
         const data = await res.json()
+        if (typeof data?.stargazers_count !== 'number' || !Number.isFinite(data.stargazers_count)) {
+            console.warn(
+                'GitHub API response missing valid stargazers_count, using fallback star count'
+            )
+            return writeStats(fallbackStars, true)
+        }
+
         return writeStats(data.stargazers_count)
     } catch (err) {
         console.warn('Failed to fetch GitHub stats, using fallback:', err)

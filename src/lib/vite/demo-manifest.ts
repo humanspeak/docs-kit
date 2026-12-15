@@ -26,35 +26,53 @@
  *
  * That's it — no `package.json` scripts to wire, no watcher to manage.
  */
-import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve as resolvePath, sep } from 'node:path'
 import type { Plugin, ViteDevServer } from 'vite'
 
-interface DemoManifestEntry {
-    /** Raw source code of the demo file — what the copy button hands to the user. */
-    code: string
-    /** Language identifier shiki was asked to highlight as. Always `'svelte'` today. */
-    lang: 'svelte'
-    /** Pre-rendered shiki HTML for both themes. CodeReferenceV2 picks the
-     *  variant matching the active theme via CSS at render time. */
-    html: {
-        light: string
-        dark: string
-    }
+import {
+    buildDemoLoadersTs,
+    buildManifestIndexJson,
+    buildVirtualDemoTypesDts,
+    type DemoDependencyGraph,
+    type DemoManifest,
+    type DemoManifestEntry
+} from './demo-codegen.js'
+import {
+    stripDocsKitChrome,
+    stripMarkedComments,
+    stripOrphanCSSRules,
+    unwrapMarkedElements
+} from './demo-strip.js'
+
+const regenerationPromisesKey = Symbol.for('docs-kit:demo-manifest:regeneration-promises')
+
+interface DemoManifestRegenerationResult {
+    manifest: DemoManifest
+    changed: boolean
 }
 
-type DemoManifest = Record<string, DemoManifestEntry>
-type DemoDependencyGraph = Record<string, string[]>
-
-interface DemoManifestIndexEntry {
-    importPath: string
-    codeBytes: number
-    htmlBytes: number
+interface DemoManifestGlobal {
+    [regenerationPromisesKey]?: Map<string, Promise<DemoManifestRegenerationResult>>
 }
 
-type DemoManifestIndex = Record<string, DemoManifestIndexEntry>
+interface ShikiHighlighter {
+    codeToHtml: (code: string, opts: { lang: string; theme: string }) => string
+}
+
+type PrettyPrinter = (source: string) => Promise<string>
+
+/** Module-level cache for the lazy-loaded Prettier formatter so subsequent
+ *  regenerations never re-import `prettier` / `prettier-plugin-svelte`. */
+let prettyPrinterPromise: Promise<PrettyPrinter> | null = null
+
+/** Module-level cache of formatted + highlighted demo entries keyed by
+ *  `(absPath, formatting/stripping/theme options)` and validated by SHA-256
+ *  content hash, so dev edits and repeated client/SSR builds only re-highlight
+ *  files whose content actually changed. */
+const entryCache = new Map<string, { contentHash: string; entry: DemoManifestEntry }>()
 
 export interface DemoManifestOptions {
     /** Filesystem root for scanning. When omitted, the plugin adopts
@@ -96,32 +114,20 @@ export interface DemoManifestOptions {
     /** Marker substrings whose enclosing comment should be stripped before
      *  highlighting. Catches both block comments inside
      *  `<script>` / `<style>` (`/* HUMANSPEAK ... *​/`) and template
-     *  comments in markup (`<!-- HUMANSPEAK ... -->`). Useful for
-     *  maintainer notes that explain *why* a demo file carries some
-     *  positioning shell, without leaking that explanation into the
-     *  published code panel. Match is plain `String.includes` —
-     *  case-sensitive, no regex.
+     *  comments in markup (`<!-- HUMANSPEAK ... -->`).
      *
-     *  Always includes `'dk-strip'` so demos that use the docs-kit
-     *  convention (`<!-- dk-strip: positioning shell -->`) just work
-     *  without configuration. Defaults are merged, not replaced. */
+     *  Always includes `'dk-strip'`. Defaults are merged, not replaced. */
     stripComments?: string[]
     /** Class names whose wrapping element should be unwrapped — the
      *  opening + closing tags vanish, the element's children stay in
      *  place as siblings. Pairs with stripping the matching CSS rule
-     *  from the demo's `<style>` block so the published source doesn't
-     *  carry an orphan selector that targets nothing.
+     *  from the demo's `<style>` block.
      *
-     *  Match is plain class-token equality (`class="foo bar"` matches
-     *  both `foo` and `bar`); no regex, no `.` prefix. Self-closing
-     *  elements aren't unwrapped (they have no children to preserve);
-     *  the plugin leaves them in place and logs a warning at build
-     *  time.
-     *
-     *  Always includes `'dk-demo-shell'` so demos using the docs-kit
-     *  centering convention (`<div class="dk-demo-shell">…</div>`) just
-     *  work without configuration. Defaults are merged, not replaced. */
+     *  Always includes `'dk-demo-shell'`. Defaults are merged, not replaced. */
     stripWrappers?: string[]
+    /** Allow `buildStart` to write manifests while running under Vitest
+     *  (`process.env.VITEST === 'true'`). Default `false`. */
+    runInVitest?: boolean
 }
 
 /** Stripped automatically — see `stripComments` / `stripWrappers` docs. */
@@ -143,6 +149,7 @@ interface ResolvedOptions {
     loaderOutput: string | false
     virtualTypesOutput: string | false
     virtualPrefix: string
+    runInVitest: boolean
 }
 
 const DEFAULT_LANGS = ['svelte', 'typescript', 'javascript', 'html']
@@ -165,344 +172,9 @@ function resolveOptions(opts: DemoManifestOptions): ResolvedOptions {
         loaderOutput: opts.loaderOutput ?? (opts.split ? 'src/lib/demo-loaders.ts' : false),
         virtualTypesOutput:
             opts.virtualTypesOutput ?? (opts.split ? 'src/lib/demo-virtual.d.ts' : false),
-        virtualPrefix: opts.virtualPrefix ?? DEFAULT_VIRTUAL_PREFIX
+        virtualPrefix: opts.virtualPrefix ?? DEFAULT_VIRTUAL_PREFIX,
+        runInVitest: opts.runInVitest ?? false
     }
-}
-
-/**
- * Strip block (`/* … *​/`) and template (`<!-- … -->`) comments whose body
- * contains any of the marker substrings. Lets consumers leave maintainer
- * notes inside demo files (explaining positioning chrome, internal
- * intent, etc.) without leaking that prose into the published code panel.
- *
- * Both comment forms are matched with non-greedy bodies so adjacent
- * comments don't accidentally fuse into a single regex match. Match is
- * `String.includes` — case-sensitive, no regex syntax to escape.
- *
- * Heuristic: doesn't try to tell apart comments inside strings/templates
- * from real comments. Demo files we ship don't embed comment delimiters
- * inside string literals, so we accept the simpler implementation.
- */
-function stripMarkedComments(source: string, markers: string[]): string {
-    if (markers.length === 0) return source
-
-    // Block comments: /* … */, possibly multi-line.
-    const blockCommentRe = /\/\*[\s\S]*?\*\//g
-    // Template comments: <!-- … -->, possibly multi-line.
-    const templateCommentRe = /<!--[\s\S]*?-->/g
-
-    const shouldStrip = (body: string): boolean => markers.some((m) => body.includes(m))
-
-    return source
-        .replace(blockCommentRe, (match) => (shouldStrip(match) ? '' : match))
-        .replace(templateCommentRe, (match) => (shouldStrip(match) ? '' : match))
-}
-
-/**
- * Unwrap every element whose `class` attribute contains any of the
- * given class tokens. The element's opening + closing tags vanish; the
- * children stay where they were as siblings of the original parent.
- *
- * Tag matching is depth-balanced by tag name so nested same-tag children
- * (e.g. a `<div>` inside our marker `<div>`) don't fool the close-tag
- * search. Multi-line attribute layouts are tolerated — we look at the
- * full text between `<` and `>` regardless of newlines.
- *
- * Self-closing matches (`<MarkerDiv ... />`) have no body to preserve;
- * we leave them in place and log a single warning per build (callers
- * presumably authored the marker class on a wrapping element, not a
- * leaf — silently dropping a leaf would be surprising).
- *
- * Heuristic, not an HTML parser: works for the closed set of patterns
- * a demo file's positioning shell uses. Won't correctly handle:
- *   - Tags inside string literals or template-literal expressions
- *   - Mismatched/unclosed tags (Svelte's compiler would have errored already)
- *   - Attribute-name collisions like `data-class="..."` (matches `class=`
- *     anchored, so this is fine in practice)
- */
-function unwrapMarkedElements(source: string, classTokens: string[]): string {
-    if (classTokens.length === 0) return source
-
-    // Match opening tags + capture tag name and attrs body.
-    // `[^<]*?` for the attrs body keeps the regex from consuming a `<`
-    // belonging to a sibling/child element; the outer `[\s\S]` flag is
-    // implicit via the character-class shape.
-    const openTagRe = /<(\w[\w-]*)([^<>]*?)>/g
-
-    // Within a captured attrs body, look for `class="…"` or `class='…'`
-    // and split the value on whitespace. Tolerates spread-style
-    // `class={…}` only loosely — we treat the literal text inside `{}`
-    // as a class string, which is good enough for typical demo files
-    // and degrades safely (no match → no strip) for dynamic classes.
-    const classValueRe = /\bclass\s*=\s*(?:["']([^"']*)["']|\{([^}]*)\})/
-
-    const hasMarkerClass = (attrs: string): boolean => {
-        const m = classValueRe.exec(attrs)
-        if (!m) return false
-        const raw = m[1] ?? m[2] ?? ''
-        const tokens = raw.replace(/['"]/g, '').split(/\s+/).filter(Boolean)
-        return tokens.some((t) => classTokens.includes(t))
-    }
-
-    /** Find the index of the matching closing tag for `<tagName>` starting
-     *  scanning at `from`. Depth-balanced by `tagName` so nested same-tag
-     *  children don't fool us. Returns `-1` if no balanced close is found. */
-    function findMatchingClose(tagName: string, from: number): number {
-        const sameTagOpenRe = new RegExp(`<${tagName}\\b[^<>]*?>`, 'g')
-        const sameTagSelfCloseRe = new RegExp(`<${tagName}\\b[^<>]*?/>`, 'g')
-        const sameTagCloseRe = new RegExp(`</${tagName}\\s*>`, 'g')
-        sameTagOpenRe.lastIndex = from
-        sameTagSelfCloseRe.lastIndex = from
-        sameTagCloseRe.lastIndex = from
-
-        let depth = 1
-        let cursor = from
-        while (depth > 0) {
-            sameTagOpenRe.lastIndex = cursor
-            sameTagSelfCloseRe.lastIndex = cursor
-            sameTagCloseRe.lastIndex = cursor
-            const opens = sameTagOpenRe.exec(source)
-            const selfs = sameTagSelfCloseRe.exec(source)
-            const closes = sameTagCloseRe.exec(source)
-            if (!closes) return -1
-
-            // Pick whichever event happens first.
-            const events = [opens, closes].filter(Boolean) as RegExpExecArray[]
-            events.sort((a, b) => a.index - b.index)
-            const next = events[0]
-            if (!next) return -1
-
-            // Self-closing same-tag elements aren't real depth changes; we
-            // detect them by checking whether the open match ends with `/>`.
-            const isSelfClose = next === opens && /\/>\s*$/.test(next[0])
-            if (next === opens && !isSelfClose) depth++
-            else if (next === closes) depth--
-
-            cursor = next.index + next[0].length
-        }
-        return cursor - `</${tagName}>`.length
-    }
-
-    // Collect ranges to delete; apply them right-to-left so earlier
-    // offsets stay valid as the string shrinks.
-    type Range = { start: number; end: number }
-    const deletions: Range[] = []
-    let warned = false
-
-    // We can't reuse `openTagRe.exec` mid-loop because we mutate the
-    // string, so collect matches first and resolve close indices once.
-    const matches: { tag: string; openStart: number; openEnd: number; isSelfClose: boolean }[] = []
-    let m: RegExpExecArray | null
-    while ((m = openTagRe.exec(source))) {
-        const [full, tag, attrs] = m
-        if (!hasMarkerClass(attrs)) continue
-        const isSelfClose = /\/>\s*$/.test(full)
-        matches.push({
-            tag,
-            openStart: m.index,
-            openEnd: m.index + full.length,
-            isSelfClose
-        })
-    }
-
-    for (const { tag, openStart, openEnd, isSelfClose } of matches) {
-        if (isSelfClose) {
-            if (!warned) {
-                // eslint-disable-next-line no-console
-                console.warn(
-                    `[docs-kit:demo-manifest] stripWrappers: self-closing <${tag}> with marker class is unsupported — leaving in place.`
-                )
-                warned = true
-            }
-            continue
-        }
-        const closeStart = findMatchingClose(tag, openEnd)
-        if (closeStart === -1) {
-            // No balanced close — leave the source untouched rather than
-            // produce a half-stripped result.
-            continue
-        }
-        const closeEnd = closeStart + `</${tag}>`.length
-        deletions.push({ start: openStart, end: openEnd })
-        deletions.push({ start: closeStart, end: closeEnd })
-    }
-
-    // Apply right-to-left.
-    deletions.sort((a, b) => b.start - a.start)
-    let out = source
-    for (const { start, end } of deletions) {
-        out = out.slice(0, start) + out.slice(end)
-    }
-    return out
-}
-
-/**
- * Strip rules from `<style>` blocks that target ONLY the given class
- * tokens. Pairs with `unwrapMarkedElements` so the published code
- * doesn't carry an orphan `.humanspeak-demo-shell { … }` rule pointing
- * at an element that no longer exists.
- *
- * Limitations:
- *  - Doesn't try to handle compound selectors. `.marker, .other`
- *    survives intact (it still has a useful arm). To strip the
- *    `.marker` arm specifically we'd need a CSS parser; deferred until
- *    we have a real reason.
- *  - At-rules (`@media`, `@supports`, …) aren't recursed into. A demo
- *    that hides its positioning shell behind `@media` will leave an
- *    orphan rule; rare enough that we accept it.
- *  - When the strip leaves the `<style>` body whitespace-only, the
- *    element itself is removed too. (Earlier versions left an empty
- *    `<style></style>` shell trailing the published code, which is
- *    visual noise — even though Svelte tolerates it at runtime.)
- */
-function stripOrphanCSSRules(source: string, classTokens: string[]): string {
-    if (classTokens.length === 0) return source
-
-    const escaped = classTokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
-    // Selector that targets ONLY one of our marker tokens (no commas,
-    // no descendant combinators). Allows for trailing pseudo-classes
-    // or :global() wrapping so `.marker:hover { … }` and
-    // `:global(.marker) { … }` both strip.
-    const orphanRuleRe = new RegExp(
-        `(?:^|\\n)[ \\t]*(?::global\\s*\\(\\s*)?\\.(?:${escaped})\\b[\\w:()\\-]*\\s*\\)?\\s*\\{[^}]*\\}`,
-        'g'
-    )
-
-    return source.replace(/<style([^>]*)>([\s\S]*?)<\/style>/g, (_full, attrs, body) => {
-        const cleaned = body.replace(orphanRuleRe, '').replace(/\n{3,}/g, '\n\n')
-        // Drop the whole `<style>` element when the strip emptied it —
-        // an empty shell in the published code panel is pure noise.
-        // `collapseBlanks` later normalises the blank line we leave
-        // behind. Preserve elements that still carry any non-whitespace
-        // content (rules we didn't target, comments, etc.).
-        if (cleaned.trim() === '') return ''
-        return `<style${attrs}>${cleaned}</style>`
-    })
-}
-
-/**
- * Strip docs-kit chrome from a demo source so the displayed snippet is
- * copy-pasteable. The raw file on disk stays as-is (it imports
- * `DemoSplitV2`, `CodeReferenceV2`, etc. so the rendered demo looks right
- * inside the brut sheet); the snippet readers see only the
- * library-against-which-this-demo-is-written usage.
- *
- * What gets stripped:
- *  1. Any `import ... from '@humanspeak/docs-kit'` line.
- *  2. Opening + closing + self-closing tags for any identifier imported
- *     from `@humanspeak/docs-kit`. Multi-line opening tags are tracked
- *     across lines (so attribute-on-its-own-line layouts don't leave
- *     orphan props in the output).
- *  3. `{#snippet name()}` and `{/snippet}` wrappers — the body inside
- *     each snippet stays in place as a sibling.
- *  4. Runs of three or more consecutive blank lines collapse to two.
- *
- * Heuristic, not a real parser — but the rule list above covers every
- * docs-kit chrome pattern the demos use today. If a demo later does
- * something fancier (conditional docs-kit tags, dynamic imports, etc.)
- * we'd need to swap this for a Svelte AST walk.
- */
-function stripDocsKitChrome(source: string): string {
-    // Collect identifiers imported from docs-kit. Handle both default and
-    // named imports across one or more lines.
-    const names = new Set<string>()
-    const namedRe = /import\s+\{([^}]*)\}\s+from\s+['"]@humanspeak\/docs-kit(?:\/[^'"]+)?['"]/g
-    const defaultRe = /import\s+(\w+)\s+from\s+['"]@humanspeak\/docs-kit(?:\/[^'"]+)?['"]/g
-    let match: RegExpExecArray | null
-    while ((match = namedRe.exec(source))) {
-        for (const raw of match[1].split(',')) {
-            const name = raw
-                .trim()
-                .split(/\s+as\s+/i)
-                .pop()
-            if (name) names.add(name)
-        }
-    }
-    while ((match = defaultRe.exec(source))) {
-        names.add(match[1].trim())
-    }
-    if (names.size === 0) {
-        // No docs-kit imports — nothing to strip. Still collapse blank-line
-        // runs so the output stays tidy.
-        return collapseBlanks(source)
-    }
-
-    // Escape for regex.
-    const namePattern = Array.from(names)
-        .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-        .join('|')
-    const importLineRe = /from\s+['"]@humanspeak\/docs-kit(?:\/[^'"]+)?['"]/
-    const openTagRe = new RegExp(`^\\s*<(?:${namePattern})(?:\\s|>|$)`)
-    const selfCloseRe = new RegExp(`^\\s*<(?:${namePattern})\\b[^>]*\\/>\\s*$`)
-    const closeTagRe = new RegExp(`^\\s*<\\/(?:${namePattern})>\\s*$`)
-    const snippetOpenRe = /^\s*\{#snippet\s+\w+\([^)]*\)\}\s*$/
-    const snippetCloseRe = /^\s*\{\/snippet\}\s*$/
-
-    const lines = source.split('\n')
-    const out: string[] = []
-    let i = 0
-    while (i < lines.length) {
-        const line = lines[i]
-
-        // Strip docs-kit imports (assume single-line — the demos we ship don't
-        // use multi-line import bodies and a Svelte parser would be overkill).
-        if (importLineRe.test(line)) {
-            i++
-            continue
-        }
-
-        // Self-closing tag fits on one line — skip just that line.
-        if (selfCloseRe.test(line)) {
-            i++
-            continue
-        }
-
-        // Opening tag (possibly spans multiple lines). Skip ahead until we see
-        // the `>` that closes the opening element so attribute lines don't
-        // leak into the output.
-        if (openTagRe.test(line)) {
-            // The opening might end on this line if there's a `>` (but no `<` after).
-            if (/>\s*$/.test(line) || line.includes('>')) {
-                i++
-                continue
-            }
-            // Multi-line: keep advancing until the line containing the
-            // closing `>` of the opening tag.
-            i++
-            while (i < lines.length && !lines[i].includes('>')) i++
-            i++ // consume the line with the closing `>`
-            continue
-        }
-
-        // Closing tag for a docs-kit component.
-        if (closeTagRe.test(line)) {
-            i++
-            continue
-        }
-
-        // Snippet wrappers — keep the body, drop the bracketing.
-        if (snippetOpenRe.test(line)) {
-            i++
-            continue
-        }
-        if (snippetCloseRe.test(line)) {
-            i++
-            continue
-        }
-
-        out.push(line)
-        i++
-    }
-
-    return collapseBlanks(out.join('\n'))
-}
-
-/** Collapse 3+ consecutive blank lines down to 2. Keeps deliberate
- *  visual gaps the consumer might have authored, but tidies the
- *  artefacts that the strip pass leaves behind when an entire block
- *  evaporated. */
-function collapseBlanks(source: string): string {
-    return source.replace(/\n{3,}/g, '\n\n')
 }
 
 /**
@@ -610,6 +282,15 @@ async function collectLocalDemoSources(
     }
 }
 
+function entryCacheKey(absPath: string, options: ResolvedOptions): string {
+    return JSON.stringify({
+        absPath,
+        themes: options.themes,
+        stripComments: options.stripComments,
+        stripWrappers: options.stripWrappers
+    })
+}
+
 /**
  * Build the manifest. Returns the new JSON text rather than writing it so
  * the caller can compare against the on-disk version and skip the write
@@ -618,38 +299,40 @@ async function collectLocalDemoSources(
 async function buildManifestJson(
     files: string[],
     options: ResolvedOptions,
-    /** Pre-loaded shiki highlighter. Hoisted out of this function so the
-     *  caller can keep one instance across regenerations during dev. */
-    highlighter: { codeToHtml: (code: string, opts: { lang: string; theme: string }) => string }
+    getHighlighter: () => Promise<ShikiHighlighter>
 ): Promise<{ manifest: DemoManifest; json: string }> {
     const examplesRoot = resolvePath(options.root, options.examplesDir)
     const manifest: DemoManifest = {}
-    const formatter = await getPrettyPrinter()
+    let formatter: PrettyPrinter | null = null
+    let highlighter: ShikiHighlighter | null = null
+
     for (const file of files) {
         const rel = toManifestKey(examplesRoot, file)
         const raw = await readFile(file, 'utf8')
+        const contentHash = createHash('sha256').update(raw).digest('hex')
+        const cacheKey = entryCacheKey(file, options)
+        const cached = entryCache.get(cacheKey)
+
+        if (cached && cached.contentHash === contentHash) {
+            manifest[rel] = cached.entry
+            continue
+        }
+
+        formatter ??= await getPrettyPrinter()
+        highlighter ??= await getHighlighter()
+
         // Display copy pipeline (order matters):
-        //   1. Drop consumer-marked comments (`stripComments`) — must
-        //      run before structural strips so a comment that lives
-        //      inside an about-to-be-unwrapped element still gets
-        //      removed even if the rest of the strip succeeds.
-        //   2. Unwrap consumer-marked wrapper elements
-        //      (`stripWrappers`). Children stay in place.
+        //   1. Drop consumer-marked comments (`stripComments`)
+        //   2. Unwrap consumer-marked wrapper elements (`stripWrappers`)
         //   3. Strip orphan CSS rules targeting those marker classes
-        //      from the demo's `<style>` block so the displayed source
-        //      doesn't carry selectors pointing at nothing.
-        //   4. Strip docs-kit chrome (imports + tags + snippet
-        //      wrappers) the consumer didn't author themselves.
-        //   5. Prettier-format the result so the orphan indentation
-        //      left behind by every strip pass gets normalised.
-        // The raw file on disk stays as-is for all of this — only the
-        // emitted manifest sees the cleaned form.
+        //   4. Strip docs-kit chrome (imports + tags + snippet wrappers)
+        //   5. Prettier-format the result
         const noComments = stripMarkedComments(raw, options.stripComments)
         const unwrapped = unwrapMarkedElements(noComments, options.stripWrappers)
         const noOrphanCSS = stripOrphanCSSRules(unwrapped, options.stripWrappers)
         const stripped = stripDocsKitChrome(noOrphanCSS)
         const code = await formatter(stripped)
-        manifest[rel] = {
+        const entry: DemoManifestEntry = {
             code,
             lang: 'svelte',
             html: {
@@ -663,160 +346,10 @@ async function buildManifestJson(
                 })
             }
         }
+        entryCache.set(cacheKey, { contentHash, entry })
+        manifest[rel] = entry
     }
     return { manifest, json: JSON.stringify(manifest, null, 2) + '\n' }
-}
-
-function buildManifestIndexJson(manifest: DemoManifest, options: ResolvedOptions): string {
-    const index: DemoManifestIndex = {}
-    for (const [key, entry] of Object.entries(manifest)) {
-        index[key] = {
-            importPath: `${options.virtualPrefix}${key}`,
-            codeBytes: Buffer.byteLength(entry.code),
-            htmlBytes: Buffer.byteLength(entry.html.light) + Buffer.byteLength(entry.html.dark)
-        }
-    }
-    return JSON.stringify(index, null, 2) + '\n'
-}
-
-function buildDemoLoadersTs(
-    manifest: DemoManifest,
-    dependencies: DemoDependencyGraph,
-    options: ResolvedOptions
-): string {
-    const lines = [
-        '/* This file is generated by docs-kit demoManifestPlugin({ split: true }). */',
-        '',
-        "import type { DemoManifestEntry } from '@humanspeak/docs-kit'",
-        '',
-        'export type DemoCodeLoader = () => Promise<{ default: DemoManifestEntry }>',
-        '',
-        'export const demoCodeLoaders = {'
-    ]
-
-    for (const key of Object.keys(manifest).sort()) {
-        lines.push(`    '${key}': () => import('${options.virtualPrefix}${key}'),`)
-    }
-
-    lines.push(
-        '} satisfies Record<string, DemoCodeLoader>',
-        '',
-        'export type DemoCodeLoaderKey = keyof typeof demoCodeLoaders',
-        '',
-        'export const demoCodeDependencies: Partial<Record<DemoCodeLoaderKey, DemoCodeLoaderKey[]>> = {'
-    )
-
-    for (const key of Object.keys(dependencies).sort()) {
-        const deps = dependencies[key].filter((dep) => dep in manifest)
-        if (deps.length === 0) continue
-        lines.push(`    '${key}': [${deps.map((dep) => `'${dep}'`).join(', ')}],`)
-    }
-
-    lines.push(
-        '}',
-        '',
-        'export interface DemoCodeSample {',
-        '    /** Stable identifier rendered in the code reference header. */',
-        '    id: string',
-        '    /** Human-readable sample label rendered next to the identifier. */',
-        '    label: string',
-        '    /** Lazy loader for the pre-highlighted demo source module. */',
-        '    load: () => Promise<{ default: DemoManifestEntry }>',
-        "    /** Optional override for docs-kit's idle preload behavior. */",
-        "    preload?: 'idle' | false",
-        '}',
-        '',
-        '/**',
-        " * Builds a lazy `CodeReferenceV2` sample from docs-kit's generated demo source key.",
-        ' *',
-        ' * @param key - Demo path emitted by `demoManifestPlugin({ split: true })`.',
-        ' * @param id - Stable sample identifier rendered in the code panel.',
-        ' * @param label - Human-readable file label rendered in the code panel.',
-        " * @param preload - Optional override for docs-kit's idle preload behavior.",
-        " * @returns A lazy code sample compatible with docs-kit's `CodeReferenceV2`.",
-        ' */',
-        'export function demoCodeSample(',
-        '    key: DemoCodeLoaderKey,',
-        '    id: string,',
-        '    label: string,',
-        "    preload?: 'idle' | false",
-        '): DemoCodeSample {',
-        '    const sample: DemoCodeSample = {',
-        '        id,',
-        '        label,',
-        '        load: demoCodeLoaders[key]',
-        '    }',
-        '',
-        '    if (preload !== undefined) {',
-        '        sample.preload = preload',
-        '    }',
-        '',
-        '    return sample',
-        '}',
-        '',
-        'function demoCodeLabelForKey(key: DemoCodeLoaderKey): string {',
-        "    return key.split('/').pop() ?? key",
-        '}',
-        '',
-        'function demoCodeIdForKey(baseId: string, key: DemoCodeLoaderKey, index: number): string {',
-        '    if (index === 0) return baseId',
-        "    const fileName = demoCodeLabelForKey(key).replace(/\\.svelte$/, '')",
-        '    const slug = fileName',
-        "        .replace(/([a-z0-9])([A-Z])/g, '$1-$2')",
-        "        .replace(/[^a-zA-Z0-9]+/g, '-')",
-        "        .replace(/^-|-$/g, '')",
-        '        .toLowerCase()',
-        '    return `${baseId}-${slug || index}`',
-        '}',
-        '',
-        '/**',
-        ' * Builds lazy `CodeReferenceV2` samples for a demo entrypoint and every',
-        ' * co-located `.svelte` component imported by that demo.',
-        ' *',
-        ' * @param key - Demo path emitted by `demoManifestPlugin({ split: true })`.',
-        ' * @param id - Stable sample identifier for the demo entrypoint.',
-        ' * @param label - Human-readable file label for the demo entrypoint.',
-        " * @param preload - Optional override for docs-kit's idle preload behavior.",
-        ' * @returns Lazy code samples for the demo followed by local component dependencies.',
-        ' */',
-        'export function demoCodeSamples(',
-        '    key: DemoCodeLoaderKey,',
-        '    id: string,',
-        '    label: string,',
-        "    preload?: 'idle' | false",
-        '): DemoCodeSample[] {',
-        '    const keys = [key, ...(demoCodeDependencies[key] ?? [])]',
-        '    return keys.map((sampleKey, index) =>',
-        '        demoCodeSample(',
-        '            sampleKey,',
-        '            demoCodeIdForKey(id, sampleKey, index),',
-        '            index === 0 ? label : demoCodeLabelForKey(sampleKey),',
-        '            preload',
-        '        )',
-        '    )',
-        '}',
-        ''
-    )
-
-    return lines.join('\n')
-}
-
-function buildVirtualDemoTypesDts(): string {
-    return [
-        '/* This file is generated by docs-kit demoManifestPlugin({ split: true }). */',
-        '',
-        "declare module 'virtual:docs-kit/demo/*' {",
-        '    interface DemoManifestEntry {',
-        '        code: string',
-        '        lang: string',
-        '        html?: { light: string; dark: string }',
-        '    }',
-        '',
-        '    const entry: DemoManifestEntry',
-        '    export default entry',
-        '}',
-        ''
-    ].join('\n')
 }
 
 function normalizeVirtualDemoId(id: string, options: ResolvedOptions): string | null {
@@ -834,17 +367,13 @@ function normalizeVirtualDemoId(id: string, options: ResolvedOptions): string | 
 /**
  * Build a prettier formatter for Svelte source. Lazy-loads `prettier` +
  * `prettier-plugin-svelte` so the plugin doesn't pay the parse cost when
- * neither is installed — falls back to a passthrough (the stripped text
- * goes straight to shiki) if either dep is missing or fails. Returns a
- * single-argument formatter so the per-file loop stays terse.
+ * neither is installed — falls back to a passthrough if either dep is
+ * missing or fails.
  */
-async function getPrettyPrinter(): Promise<(source: string) => Promise<string>> {
+async function loadPrettyPrinter(): Promise<PrettyPrinter> {
     try {
         const [{ default: prettier }, sveltePlugin] = await Promise.all([
             import('prettier'),
-            // The Svelte plugin's default export is the plugin object; some
-            // resolvers expose it under `default`, others as the module
-            // itself. Tolerate both.
             import('prettier-plugin-svelte').then((m: { default?: unknown }) => m.default ?? m)
         ])
         return async (source: string) => {
@@ -852,9 +381,6 @@ async function getPrettyPrinter(): Promise<(source: string) => Promise<string>> 
                 return await prettier.format(source, {
                     parser: 'svelte',
                     plugins: [sveltePlugin as never],
-                    // Match what most consumers want for a copy-pasteable
-                    // snippet — readable line length, 4-space tabs, single
-                    // quotes, no trailing commas in templates.
                     printWidth: 100,
                     tabWidth: 4,
                     useTabs: false,
@@ -863,17 +389,32 @@ async function getPrettyPrinter(): Promise<(source: string) => Promise<string>> 
                     trailingComma: 'none'
                 })
             } catch {
-                // Formatter blew up on this specific source — keep the
-                // stripped-but-unformatted version rather than failing the
-                // whole manifest build.
                 return source
             }
         }
     } catch {
-        // Prettier (or the Svelte plugin) isn't installed in the consumer
-        // — that's fine, the stripped source is still copy-pasteable.
         return async (source: string) => source
     }
+}
+
+function getPrettyPrinter(): Promise<PrettyPrinter> {
+    if (!prettyPrinterPromise) {
+        prettyPrinterPromise = loadPrettyPrinter()
+    }
+    return prettyPrinterPromise
+}
+
+async function writeIfChanged(outPath: string, next: string): Promise<boolean> {
+    if (existsSync(outPath)) {
+        try {
+            if ((await readFile(outPath, 'utf8')) === next) return false
+        } catch {
+            /* fall through and write */
+        }
+    }
+    await mkdir(dirname(outPath), { recursive: true })
+    await writeFile(outPath, next, 'utf8')
+    return true
 }
 
 /**
@@ -884,15 +425,6 @@ async function getPrettyPrinter(): Promise<(source: string) => Promise<string>> 
  */
 export function demoManifestPlugin(userOptions: DemoManifestOptions = {}): Plugin {
     const opts = resolveOptions(userOptions)
-    // Computed eagerly from `opts.root` (= `process.cwd()` by default)
-    // so the very first synchronous code path keeps working, then
-    // re-resolved in `configResolved` against Vite's *project* root
-    // when the consumer didn't pass an explicit `root`. Without that
-    // re-resolve, invocations from outside the project — e.g.
-    // `pnpm --filter docs dev` running vite from the workspace root —
-    // would land the manifest at `<workspace>/src/lib/...` instead of
-    // `<project>/src/lib/...`, and any `import '#lib/demo-manifest.json'`
-    // would fail to find a file the plugin had actually written.
     let examplesAbs = resolvePath(opts.root, opts.examplesDir)
     let outputAbs = resolvePath(opts.root, opts.output)
     let loaderOutputAbs: string | false =
@@ -901,17 +433,10 @@ export function demoManifestPlugin(userOptions: DemoManifestOptions = {}): Plugi
         opts.virtualTypesOutput === false ? false : resolvePath(opts.root, opts.virtualTypesOutput)
     let manifestCache: DemoManifest = {}
 
-    // Singleton highlighter — created lazily on first run, reused across
-    // every subsequent regeneration so we don't repeatedly pay shiki's
-    // grammar-loading cost during dev.
-    let highlighter: {
-        codeToHtml: (code: string, opts: { lang: string; theme: string }) => string
-    } | null = null
+    let highlighter: ShikiHighlighter | null = null
 
-    async function getHighlighter() {
+    async function getHighlighter(): Promise<ShikiHighlighter> {
         if (highlighter) return highlighter
-        // Dynamic import keeps shiki out of consumers' bundles that don't
-        // use the plugin and lets it stay an optional peer dep.
         const { createHighlighter } = await import('shiki')
         highlighter = await createHighlighter({
             themes: opts.themes,
@@ -920,67 +445,64 @@ export function demoManifestPlugin(userOptions: DemoManifestOptions = {}): Plugi
         return highlighter
     }
 
-    async function regenerate() {
+    async function regenerate(): Promise<DemoManifestRegenerationResult> {
         const demoFiles = await findDemoFiles(examplesAbs)
         const { files, dependencies } = await collectLocalDemoSources(demoFiles, examplesAbs)
-        const h = await getHighlighter()
-        const { manifest, json: fullJson } = await buildManifestJson(files, opts, h)
+        const { manifest, json: fullJson } = await buildManifestJson(files, opts, getHighlighter)
         manifestCache = manifest
         const json = opts.split ? buildManifestIndexJson(manifest, opts) : fullJson
-        let changed = false
-
-        // Skip the write if the content hasn't changed — saves a no-op
-        // round trip through Vite's watcher (which would otherwise see the
-        // mtime bump and trigger HMR for a file whose content is identical).
-        let current = ''
-        if (existsSync(outputAbs)) {
-            try {
-                current = await readFile(outputAbs, 'utf8')
-            } catch {
-                /* fall through and write */
-            }
-        }
-        if (current !== json) {
-            await mkdir(dirname(outputAbs), { recursive: true })
-            await writeFile(outputAbs, json, 'utf8')
-            changed = true
-        }
+        let changed = await writeIfChanged(outputAbs, json)
 
         if (opts.split && typeof loaderOutputAbs === 'string') {
             const loaderTs = buildDemoLoadersTs(manifest, dependencies, opts)
-            let currentLoader = ''
-            if (existsSync(loaderOutputAbs)) {
-                try {
-                    currentLoader = await readFile(loaderOutputAbs, 'utf8')
-                } catch {
-                    /* fall through and write */
-                }
-            }
-            if (currentLoader !== loaderTs) {
-                await mkdir(dirname(loaderOutputAbs), { recursive: true })
-                await writeFile(loaderOutputAbs, loaderTs, 'utf8')
+            if (await writeIfChanged(loaderOutputAbs, loaderTs)) {
                 changed = true
             }
         }
 
         if (opts.split && typeof virtualTypesOutputAbs === 'string') {
-            const virtualTypesDts = buildVirtualDemoTypesDts()
-            let currentVirtualTypes = ''
-            if (existsSync(virtualTypesOutputAbs)) {
-                try {
-                    currentVirtualTypes = await readFile(virtualTypesOutputAbs, 'utf8')
-                } catch {
-                    /* fall through and write */
-                }
-            }
-            if (currentVirtualTypes !== virtualTypesDts) {
-                await mkdir(dirname(virtualTypesOutputAbs), { recursive: true })
-                await writeFile(virtualTypesOutputAbs, virtualTypesDts, 'utf8')
+            const virtualTypesDts = buildVirtualDemoTypesDts(opts)
+            if (await writeIfChanged(virtualTypesOutputAbs, virtualTypesDts)) {
                 changed = true
             }
         }
 
-        return changed
+        return { manifest, changed }
+    }
+
+    async function regenerateOnce(): Promise<DemoManifestRegenerationResult> {
+        const globalState = globalThis as typeof globalThis & DemoManifestGlobal
+        const inFlight =
+            globalState[regenerationPromisesKey] ??
+            new Map<string, Promise<DemoManifestRegenerationResult>>()
+        globalState[regenerationPromisesKey] = inFlight
+
+        const key = JSON.stringify({
+            root: opts.root,
+            examplesAbs,
+            outputAbs,
+            loaderOutputAbs,
+            virtualTypesOutputAbs,
+            split: opts.split,
+            virtualPrefix: opts.virtualPrefix,
+            themes: opts.themes,
+            langs: opts.langs,
+            stripComments: opts.stripComments,
+            stripWrappers: opts.stripWrappers
+        })
+
+        let promise = inFlight.get(key)
+        if (!promise) {
+            promise = regenerate().finally(() => {
+                if (inFlight.get(key) === promise) {
+                    inFlight.delete(key)
+                }
+            })
+            inFlight.set(key, promise)
+        }
+        const result = await promise
+        manifestCache = result.manifest
+        return result
     }
 
     async function loadVirtualDemo(id: string) {
@@ -988,7 +510,7 @@ export function demoManifestPlugin(userOptions: DemoManifestOptions = {}): Plugi
         if (!key) return null
 
         if (!manifestCache[key]) {
-            await regenerate()
+            await regenerateOnce()
         }
 
         const entry = manifestCache[key]
@@ -1010,8 +532,6 @@ export function demoManifestPlugin(userOptions: DemoManifestOptions = {}): Plugi
 
     return {
         name: 'docs-kit:demo-manifest',
-        // Run before SvelteKit / svelte plugins so the manifest exists when
-        // any +page.svelte that imports it is first resolved.
         enforce: 'pre',
         resolveId(id) {
             const key = normalizeVirtualDemoId(id, opts)
@@ -1022,11 +542,6 @@ export function demoManifestPlugin(userOptions: DemoManifestOptions = {}): Plugi
             return loadVirtualDemo(id)
         },
         configResolved(config) {
-            // Honor an explicit `root` option from the consumer. Otherwise
-            // adopt Vite's resolved project root — `config.root` is the
-            // directory containing `vite.config.{ts,js}` (or whatever the
-            // CLI's `--root` argument points at), which is the consumer's
-            // *project*, not the cwd vite was launched from.
             if (userOptions.root !== undefined) return
             opts.root = config.root
             examplesAbs = resolvePath(config.root, opts.examplesDir)
@@ -1039,31 +554,37 @@ export function demoManifestPlugin(userOptions: DemoManifestOptions = {}): Plugi
                     : resolvePath(config.root, opts.virtualTypesOutput)
         },
         async buildStart() {
-            await regenerate()
+            if (process.env.VITEST === 'true' && !opts.runInVitest) return
+            await regenerateOnce()
         },
         configureServer(server: ViteDevServer) {
-            // Make sure Vite's watcher knows about every demo file and any
-            // imported local component even if no module currently imports
-            // them — otherwise a brand-new file's first save wouldn't fire
-            // `change`.
-            findDemoFiles(examplesAbs).then(async (demoFiles) => {
-                const { files } = await collectLocalDemoSources(demoFiles, examplesAbs)
-                for (const file of files) server.watcher.add(file)
-                // Also watch the examples dir itself so newly created
-                // demo/component files get picked up.
-                server.watcher.add(examplesAbs)
-            })
+            findDemoFiles(examplesAbs)
+                .then(async (demoFiles) => {
+                    const { files } = await collectLocalDemoSources(demoFiles, examplesAbs)
+                    for (const file of files) server.watcher.add(file)
+                    server.watcher.add(examplesAbs)
+                })
+                .catch((err) => {
+                    console.warn('[docs-kit:demo-manifest] Failed to scan demos for watcher:', err)
+                })
 
-            const onWatcherEvent = async (file: string) => {
-                if (!isWatchedExampleSvelteFile(file)) return
-                const changed = await regenerate()
-                if (changed) {
-                    // Vite's JSON-import HMR will fire automatically when the
-                    // manifest file changes on disk, but a full reload makes
-                    // the update predictable for snippet panels that bind to
-                    // pre-highlighted HTML strings via `{@html ...}`.
-                    server.ws.send({ type: 'full-reload', path: '*' })
-                }
+            let watchQueue: Promise<void> = Promise.resolve()
+            const onWatcherEvent = (file: string) => {
+                const abs = relative('', file) ? resolvePath(file) : file
+                if (!isWatchedExampleSvelteFile(abs)) return
+                watchQueue = watchQueue.then(async () => {
+                    try {
+                        const { changed } = await regenerate()
+                        if (changed) {
+                            server.ws.send({ type: 'full-reload', path: '*' })
+                        }
+                    } catch (err) {
+                        console.warn(
+                            `[docs-kit:demo-manifest] Failed to regenerate after change to ${abs}:`,
+                            err
+                        )
+                    }
+                })
             }
             server.watcher.on('add', onWatcherEvent)
             server.watcher.on('change', onWatcherEvent)

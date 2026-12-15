@@ -39,6 +39,7 @@
 <script lang="ts">
     import type { Competitor, ComparisonOurs, CompareFooterCta } from '../types/compare.js'
     import { getSeoContext } from '../contexts/seo.js'
+    import { createHumanspeakOrg, serializeJsonLd } from '../utils/json-ld.js'
 
     interface Props {
         competitor: Competitor
@@ -65,13 +66,15 @@
         competitor,
         others,
         ours,
-        getStartedHref = '/docs',
+        getStartedHref,
         examplesHref = '/examples',
         examplesLabel = 'examples',
         footerCta,
         emitJsonLd = true,
         ogFeatures = ['Feature Comparison', 'Pros & Cons', 'Migration Guide', 'Honest Verdict']
     }: Props = $props()
+
+    const resolvedGetStartedHref = $derived(getStartedHref ?? ours.docsBaseHref ?? '/docs')
 
     const seo = getSeoContext()
     // Apply SEO metadata. Synchronous call is what SSR sees — $effect is
@@ -88,26 +91,41 @@
         seo.ogTagline = competitor.tagline
         seo.ogFeatures = ogFeatures
         seo.ogSlug = `compare-${competitor.slug}`
+        seo.ogType = 'article'
+        seo.markdownHref = `/compare/${competitor.slug}.md`
     }
     applySeo()
-    $effect(applySeo)
+    $effect(() => {
+        applySeo()
+        return () => {
+            if (!seo) return
+            seo.title = undefined
+            seo.description = undefined
+            seo.h1 = undefined
+            seo.ogTitle = undefined
+            seo.ogTagline = undefined
+            seo.ogFeatures = undefined
+            seo.ogSlug = undefined
+            seo.ogType = undefined
+            seo.markdownHref = undefined
+        }
+    })
+
+    const siteOrigin = $derived(ours.url.replace(/\/+$/, ''))
 
     const articleJsonLd = $derived.by(() => {
         if (!emitJsonLd) return ''
-        return `<${'script'} type="application/ld+json">${JSON.stringify({
+        return serializeJsonLd({
             '@context': 'https://schema.org',
             '@type': 'Article',
             headline: `${ours.name} vs ${competitor.name}`,
             description: competitor.seoDescription ?? competitor.description,
-            author: { '@type': 'Organization', name: 'Humanspeak', url: 'https://humanspeak.com' },
-            publisher: {
-                '@type': 'Organization',
-                name: 'Humanspeak',
-                url: 'https://humanspeak.com'
-            },
+            image: `${siteOrigin}/social-cards/og-compare-${competitor.slug}.png`,
+            author: createHumanspeakOrg(),
+            publisher: createHumanspeakOrg(),
             mainEntityOfPage: {
                 '@type': 'WebPage',
-                '@id': `${ours.url}/compare/${competitor.slug}`
+                '@id': `${siteOrigin}/compare/${competitor.slug}`
             },
             about: [
                 {
@@ -121,11 +139,11 @@
                     '@type': 'SoftwareApplication',
                     name: competitor.name,
                     applicationCategory: 'DeveloperApplication',
-                    ...(competitor.website ? { url: competitor.website }: {})
+                    ...(competitor.website ? { url: competitor.website } : {})
                 }
             ],
             keywords: competitor.keywords
-        })}</${'script'}>`
+        })
     })
 
     type CellShape = { kind: 'yes' | 'no' | 'text'; text: string }
@@ -138,7 +156,7 @@
     const footerLabel = $derived(
         footerCta?.label ?? { prefix: 'try ', accent: ours.name.toLowerCase() }
     )
-    const footerHref = $derived(footerCta?.href ?? getStartedHref)
+    const footerHref = $derived(footerCta?.href ?? resolvedGetStartedHref)
     const footerHint = $derived(footerCta?.hint ?? 'install in 30 seconds')
     const oursLower = $derived(ours.name.toLowerCase())
 </script>
@@ -206,7 +224,7 @@
             </h1>
             <p class="sub">{competitor.tagline}</p>
             <div class="cta-row">
-                <a class="pri" href={getStartedHref}>get started ↗</a>
+                <a class="pri" href={resolvedGetStartedHref}>get started ↗</a>
                 <a href={examplesHref}>{examplesLabel}</a>
                 <a href="/compare">all comparisons</a>
             </div>

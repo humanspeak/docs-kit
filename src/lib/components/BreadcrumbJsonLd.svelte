@@ -1,6 +1,7 @@
 <script lang="ts">
     import type { DocsKitConfig } from '../config.js'
     import { getBreadcrumbContext } from '../contexts/breadcrumb.js'
+    import { serializeJsonLd } from '../utils/json-ld.js'
 
     const { config }: { config: DocsKitConfig } = $props()
 
@@ -20,11 +21,11 @@
                     ...(b.href ? { item: `${config.url}${b.href}` }: {})
                 }))
         ]
-        return `<${'script'} type="application/ld+json">${JSON.stringify({
+        return serializeJsonLd({
             '@context': 'https://schema.org',
             '@type': 'BreadcrumbList',
             itemListElement: listItems
-        })}</${'script'}>`
+        })
     })
 </script>
 

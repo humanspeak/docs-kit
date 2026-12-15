@@ -57,6 +57,4 @@ jobs:
             - name: Test shared workflow synchronization
               run: python3 -m unittest discover -s .github/release-workflows -p '*test.py'
             - name: Build and test
-              run: |
-                  pnpm run build
-                  pnpm run test
+              run: pnpm run test

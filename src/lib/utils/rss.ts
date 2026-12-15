@@ -28,27 +28,41 @@ export const generateRssFeed = (
     config: DocsKitConfig,
     basePath = '/blog'
 ): string => {
+    const baseUrl = config.url.replace(/\/+$/, '')
+    const cleanBasePath = basePath.replace(/^\/+|\/+$/g, '')
+    const normalizedBasePath = cleanBasePath ? `/${cleanBasePath}` : ''
+    const channelLink = `${baseUrl}${normalizedBasePath}`
+    const feedLink = `${baseUrl}${normalizedBasePath}/rss.xml`
+
     const items = posts
-        .map(
-            (post) => `    <item>
+        .map((post) => {
+            const postUrl = `${baseUrl}${normalizedBasePath}/${post.slug}`
+            const parsedDate = new Date(post.date)
+            const pubDateLine = Number.isNaN(parsedDate.getTime())
+                ? ''
+                : `\n      <pubDate>${parsedDate.toUTCString()}</pubDate>`
+            const categoryLines = post.tags
+                .map((t) => `\n      <category>${escapeXml(t)}</category>`)
+                .join('')
+
+            return `    <item>
       <title>${escapeXml(post.title)}</title>
-      <link>${config.url}${basePath}/${post.slug}</link>
-      <guid isPermaLink="true">${config.url}${basePath}/${post.slug}</guid>
-      <description>${escapeXml(post.description)}</description>
-      <pubDate>${new Date(post.date).toUTCString()}</pubDate>
-      <author>${escapeXml(post.author)}</author>${post.tags.map((t) => `\n      <category>${escapeXml(t)}</category>`).join('')}
+      <link>${escapeXml(postUrl)}</link>
+      <guid isPermaLink="true">${escapeXml(postUrl)}</guid>
+      <description>${escapeXml(post.description)}</description>${pubDateLine}
+      <author>${escapeXml(post.author)}</author>${categoryLines}
     </item>`
-        )
+        })
         .join('\n')
 
     return `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
     <title>${escapeXml(config.name)} Blog</title>
-    <link>${config.url}${basePath}</link>
+    <link>${escapeXml(channelLink)}</link>
     <description>${escapeXml(config.description)}</description>
     <language>en</language>
-    <atom:link href="${config.url}${basePath}/rss.xml" rel="self" type="application/rss+xml"/>
+    <atom:link href="${escapeXml(feedLink)}" rel="self" type="application/rss+xml"/>
 ${items}
   </channel>
 </rss>`

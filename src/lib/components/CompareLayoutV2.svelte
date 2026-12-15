@@ -15,13 +15,8 @@
     import type { Snippet } from 'svelte'
     import type { DocsKitConfig } from '../config.js'
     import type { Breadcrumb } from '../contexts/breadcrumb.js'
+    import type { NavLink } from '../types/nav.js'
     import BrutLayoutV2 from './BrutLayoutV2.svelte'
-
-    interface NavLink {
-        label: string
-        href: string
-        external?: boolean
-    }
 
     interface Props {
         /** Site identity. Passed straight through to the underlying `BrutLayoutV2`. */

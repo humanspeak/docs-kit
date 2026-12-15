@@ -54,7 +54,32 @@ export const loadBlogPostsMdsvex = (
         })
     }
 
-    return posts.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+    const toTimestamp = (dateStr: string): number => {
+        const ms = new Date(dateStr).getTime()
+        return Number.isNaN(ms) ? 0 : ms
+    }
+
+    return posts.sort((a, b) => toTimestamp(b.date) - toTimestamp(a.date))
+}
+
+/**
+ * Formats an ISO blog date string in UTC so date-only strings like `'2026-04-01'`
+ * render deterministically across all timezones and avoid SSR/client hydration
+ * mismatches. Returns the original input string when it cannot be parsed.
+ *
+ * @param iso - ISO date string (e.g. `'2026-04-01'`).
+ * @param month - Month format (`'long'` or `'short'`, defaults to `'long'`).
+ * @returns Formatted date string in UTC, or `iso` if invalid.
+ */
+export const formatBlogDate = (iso: string, month: 'long' | 'short' = 'long'): string => {
+    const date = new Date(iso)
+    if (Number.isNaN(date.getTime())) return iso
+    return date.toLocaleDateString('en-US', {
+        year: 'numeric',
+        month,
+        day: 'numeric',
+        timeZone: 'UTC'
+    })
 }
 
 /**

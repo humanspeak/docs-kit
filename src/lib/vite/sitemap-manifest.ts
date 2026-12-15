@@ -27,10 +27,15 @@
  * Pair with the existing `routes/sitemap.xml/+server.ts` (or equivalent)
  * that reads the JSON and emits the XML feed.
  */
+import { execFile as execFileCallback } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve as resolvePath, sep } from 'node:path'
+import { promisify } from 'node:util'
 import type { Plugin, ViteDevServer } from 'vite'
+
+const execFile = promisify(execFileCallback)
+const GIT_LOG_MAX_BUFFER = 20 * 1024 * 1024
 
 type SitemapManifest = Record<string, string>
 type SitemapPageData =
@@ -70,6 +75,9 @@ export interface SitemapManifestOptions {
      *  file itself is only a placeholder like `/compare/[slug]`. Mirrors
      *  `socialCardsPlugin({ extraPages })` for runtime-built pages. */
     extraPages?: SitemapPageData[]
+    /** Allow `buildStart` to write the manifest while running under Vitest
+     *  (`process.env.VITEST === 'true'`). Default `false`. */
+    runInVitest?: boolean
 }
 
 interface ResolvedOptions {
@@ -79,6 +87,7 @@ interface ResolvedOptions {
     blogDir: string | false
     excludePrefixes: string[]
     extraPages: SitemapPageData[]
+    runInVitest: boolean
 }
 
 function resolveOptions(opts: SitemapManifestOptions): ResolvedOptions {
@@ -89,35 +98,119 @@ function resolveOptions(opts: SitemapManifestOptions): ResolvedOptions {
         output: opts.output ?? 'src/lib/sitemap-manifest.json',
         blogDir: opts.blogDir === false ? false : (opts.blogDir ?? 'src/content/blog'),
         excludePrefixes: opts.excludePrefixes ?? ['/social-cards'],
-        extraPages: opts.extraPages ?? []
+        extraPages: opts.extraPages ?? [],
+        runInVitest: opts.runInVitest ?? false
     }
 }
 
 /** Convert a `+page.svelte` (or .svx / .md) absolute path to the route it
- *  serves: strip the routes root and the `/+page.*` suffix; map empty to
- *  `/` for the home route. */
+ *  serves: strip the routes root, SvelteKit `(group)` route-group segments,
+ *  and the `/+page.*` suffix; map empty to `/` for the home route. */
 function toRoutePath(file: string, routesRoot: string): string {
-    let p = file.replace(routesRoot, '')
-    p = p.replace(/[\\/]\+page\.(svelte|svx|md)$/i, '')
-    p = p.split(sep).join('/')
-    return p === '' ? '/' : p
+    const rel = relative(routesRoot, file)
+        .split(sep)
+        .join('/')
+        .replace(/(?:^|\/)\+page\.(svelte|svx|md)$/i, '')
+    const segments = rel
+        .split('/')
+        .filter((segment) => segment.length > 0 && !/^\(.+\)$/.test(segment))
+    return segments.length === 0 ? '/' : `/${segments.join('/')}`
 }
 
 function isDynamicRoute(route: string): boolean {
-    return route.split('/').some((segment) => /^\[.+\]$/.test(segment))
+    return route.split('/').some((segment) => /\[.+\]/.test(segment))
 }
 
 function normalizeRoute(route: string): string {
     return route.startsWith('/') ? route : `/${route}`
 }
 
-async function getExtraPageDate(page: SitemapPageData, root: string): Promise<string> {
+/** Build a canonical-path → `YYYY-MM-DD` map from a single batched `git log`
+ *  pass. Dirty or untracked files reported by `git status --porcelain` are
+ *  omitted so callers fall back to their filesystem `mtime`. Returns an empty
+ *  map when `root` is not inside a git repo or `git` fails. */
+async function loadGitLastmodMap(root: string): Promise<Map<string, string>> {
+    const dates = new Map<string, string>()
+    try {
+        const { stdout: topLevelStdout } = await execFile('git', ['rev-parse', '--show-toplevel'], {
+            cwd: root
+        })
+        const topLevelRaw = topLevelStdout.trim()
+        if (!topLevelRaw) return dates
+        const topLevel = await realpath(topLevelRaw).catch(() => resolvePath(topLevelRaw))
+
+        const { stdout: logStdout } = await execFile(
+            'git',
+            ['-c', 'core.quotePath=false', 'log', '--format=__DATE__%cs', '--name-only'],
+            { cwd: root, maxBuffer: GIT_LOG_MAX_BUFFER }
+        )
+
+        let currentDate: string | null = null
+        for (const rawLine of logStdout.split(/\r?\n/)) {
+            if (rawLine.startsWith('__DATE__')) {
+                const candidate = rawLine.slice('__DATE__'.length).trim()
+                currentDate = /^\d{4}-\d{2}-\d{2}$/.test(candidate) ? candidate : null
+                continue
+            }
+            if (!rawLine || !currentDate) continue
+            const absPath = resolvePath(topLevel, rawLine)
+            if (!dates.has(absPath)) {
+                dates.set(absPath, currentDate)
+            }
+        }
+
+        try {
+            const { stdout: statusStdout } = await execFile(
+                'git',
+                ['-c', 'core.quotePath=false', 'status', '--porcelain', '-z'],
+                { cwd: root, maxBuffer: GIT_LOG_MAX_BUFFER }
+            )
+            const tokens = statusStdout.split('\0')
+            for (let i = 0; i < tokens.length; i++) {
+                const entry = tokens[i]
+                if (!entry || entry.length < 4) continue
+                const status = entry.slice(0, 2)
+                const repoPath = entry.slice(3)
+                dates.delete(resolvePath(topLevel, repoPath))
+                if (
+                    status[0] === 'R' ||
+                    status[0] === 'C' ||
+                    status[1] === 'R' ||
+                    status[1] === 'C'
+                ) {
+                    i += 1
+                }
+            }
+        } catch {
+            /* keep log dates if status check fails */
+        }
+    } catch {
+        return new Map()
+    }
+    return dates
+}
+
+async function resolveFileLastmod(
+    filePath: string,
+    gitDates: Map<string, string>
+): Promise<string> {
+    const canonical = await realpath(filePath).catch(() => resolvePath(filePath))
+    const gitDate = gitDates.get(canonical)
+    if (gitDate) return gitDate
+    const s = await stat(filePath)
+    return new Date(s.mtimeMs).toISOString().slice(0, 10)
+}
+
+async function getExtraPageDate(
+    page: SitemapPageData,
+    root: string,
+    gitDates: Map<string, string>
+): Promise<string> {
     if (typeof page !== 'string') {
         if (page.lastmod) return page.lastmod
         if (page.source) {
             const source = resolvePath(root, page.source)
-            const s = await stat(source)
-            return new Date(s.mtimeMs).toISOString().slice(0, 10)
+            return resolveFileLastmod(source, gitDates)
         }
     }
     return new Date().toISOString().slice(0, 10)
@@ -149,36 +242,42 @@ async function findPageFiles(dir: string, out: string[] = []): Promise<string[]>
  *  copy and skip the write when nothing changed. */
 async function buildManifest(options: ResolvedOptions): Promise<string> {
     const routesRoot = resolvePath(options.root, options.routesDir)
-    const files = await findPageFiles(routesRoot)
+    const [files, gitDates] = await Promise.all([
+        findPageFiles(routesRoot),
+        loadGitLastmodMap(options.root)
+    ])
     const manifest: SitemapManifest = {}
     for (const file of files) {
         const route = toRoutePath(file, routesRoot)
         if (isDynamicRoute(route)) continue
         if (options.excludePrefixes.some((p) => route.startsWith(p))) continue
-        const s = await stat(file)
-        manifest[route] = new Date(s.mtimeMs).toISOString().slice(0, 10)
+        manifest[route] = await resolveFileLastmod(file, gitDates)
     }
 
     if (options.blogDir) {
         const blogRoot = resolvePath(options.root, options.blogDir)
         if (existsSync(blogRoot)) {
             const blogEntries = await readdir(blogRoot, { withFileTypes: true })
-            let hasAny = false
+            let maxBlogDate = ''
             for (const entry of blogEntries) {
                 if (!entry.isFile() || !entry.name.endsWith('.md')) continue
                 const slug = entry.name.replace(/\.md$/, '')
-                const s = await stat(join(blogRoot, entry.name))
-                manifest[`/blog/${slug}`] = new Date(s.mtimeMs).toISOString().slice(0, 10)
-                hasAny = true
+                const lastmod = await resolveFileLastmod(join(blogRoot, entry.name), gitDates)
+                manifest[`/blog/${slug}`] = lastmod
+                if (!maxBlogDate || lastmod > maxBlogDate) {
+                    maxBlogDate = lastmod
+                }
             }
-            if (hasAny) manifest['/blog'] = new Date().toISOString().slice(0, 10)
+            if (maxBlogDate) {
+                manifest['/blog'] = maxBlogDate
+            }
         }
     }
 
     for (const page of options.extraPages) {
         const route = normalizeRoute(typeof page === 'string' ? page : page.route)
         if (options.excludePrefixes.some((p) => route.startsWith(p))) continue
-        manifest[route] = await getExtraPageDate(page, options.root)
+        manifest[route] = await getExtraPageDate(page, options.root, gitDates)
     }
 
     return JSON.stringify(manifest, null, 2) + '\n'
@@ -215,7 +314,6 @@ export function sitemapManifestPlugin(userOptions: SitemapManifestOptions = {}):
         let current = ''
         if (existsSync(outputAbs)) {
             try {
-                const { readFile } = await import('node:fs/promises')
                 current = await readFile(outputAbs, 'utf8')
             } catch {
                 /* fall through and write */
@@ -265,15 +363,23 @@ export function sitemapManifestPlugin(userOptions: SitemapManifestOptions = {}):
             )
         },
         async buildStart() {
+            if (process.env.VITEST === 'true' && !opts.runInVitest) return
             await regenerate()
         },
         configureServer(server: ViteDevServer) {
             // Watch every page file even if no module currently imports
             // it, so a brand-new file's first save fires `change`.
-            findPageFiles(routesAbs).then((files) => {
-                for (const file of files) server.watcher.add(file)
-                server.watcher.add(routesAbs)
-            })
+            findPageFiles(routesAbs)
+                .then((files) => {
+                    for (const file of files) server.watcher.add(file)
+                    server.watcher.add(routesAbs)
+                })
+                .catch((err) => {
+                    console.warn(
+                        '[docs-kit:sitemap-manifest] Failed to scan routes for watcher:',
+                        err
+                    )
+                })
             if (blogAbs) {
                 server.watcher.add(blogAbs)
             }
@@ -282,19 +388,26 @@ export function sitemapManifestPlugin(userOptions: SitemapManifestOptions = {}):
             }
 
             const onEvent = async (file: string) => {
-                // `findPageFiles` only finds files that exist, so for
-                // additions we need a wider net — match on the path
-                // pattern directly via `isWatched`.
-                const abs = relative('', file) ? resolvePath(file) : file
-                if (!isWatched(abs) && !extraPageSources.has(abs)) return
-                const changed = await regenerate()
-                if (changed) {
-                    // The sitemap-manifest JSON is imported as a regular
-                    // JSON module — Vite's HMR will reload any importer
-                    // automatically when the file changes on disk. We
-                    // also broadcast a soft signal in case a consumer
-                    // pinned the manifest to a server-only path.
-                    server.ws.send({ type: 'full-reload', path: '*' })
+                try {
+                    // `findPageFiles` only finds files that exist, so for
+                    // additions we need a wider net — match on the path
+                    // pattern directly via `isWatched`.
+                    const abs = relative('', file) ? resolvePath(file) : file
+                    if (!isWatched(abs) && !extraPageSources.has(abs)) return
+                    const changed = await regenerate()
+                    if (changed) {
+                        // The sitemap-manifest JSON is imported as a regular
+                        // JSON module — Vite's HMR will reload any importer
+                        // automatically when the file changes on disk. We
+                        // also broadcast a soft signal in case a consumer
+                        // pinned the manifest to a server-only path.
+                        server.ws.send({ type: 'full-reload', path: '*' })
+                    }
+                } catch (err) {
+                    console.warn(
+                        '[docs-kit:sitemap-manifest] Failed to regenerate sitemap manifest:',
+                        err
+                    )
                 }
             }
             server.watcher.on('add', onEvent)

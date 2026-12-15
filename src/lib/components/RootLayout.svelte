@@ -8,6 +8,7 @@
     import type { Snippet } from 'svelte'
     import type { DocsKitConfig } from '../config.js'
     import type { SeoContext } from '../contexts/seo.js'
+    import { createHumanspeakOrg, serializeJsonLd } from '../utils/json-ld.js'
     import BreadcrumbContextProvider from './BreadcrumbContextProvider.svelte'
     import BreadcrumbJsonLd from './BreadcrumbJsonLd.svelte'
     import SeoContextProvider from './SeoContextProvider.svelte'
@@ -18,12 +19,16 @@
         config,
         favicon = '/favicon.png',
         stars,
+        version,
+        emitSoftwareApp = true,
         children
     }: {
         config: DocsKitConfig
         /** Stable public PNG/ICO URL. Keep visible header logos separate. */
         favicon?: string
         stars?: number
+        version?: string
+        emitSoftwareApp?: boolean
         children: Snippet
     } = $props()
 
@@ -34,49 +39,53 @@
     const repoUrl = $derived(`https://github.com/${config.repo}`)
 
     const softwareAppJsonLd = $derived(
-        stars != null
-            ? '<script type="application/ld+json">' +
-                  JSON.stringify({
-                      '@context': 'https://schema.org',
-                      '@type': 'SoftwareApplication',
-                      name: config.name,
-                      description: config.description,
-                      url: config.url,
-                      downloadUrl: npmUrl,
-                      applicationCategory: 'DeveloperApplication',
-                      operatingSystem: 'Any',
-                      softwareRequirements: config.softwareRequirements ?? 'Svelte 5',
-                      license: 'https://opensource.org/licenses/MIT',
-                      keywords: config.keywords,
-                      // A private repo's URLs are 404s for visitors — omit them.
-                      ...(config.hideGithub ? {}: { releaseNotes: `${repoUrl}/releases` }),
-                      ...(config.programmingLanguages
-                          ? { programmingLanguage: config.programmingLanguages }
-                          : {}),
-                      author: {
-                          '@type': 'Organization',
-                          name: 'Humanspeak, Inc.',
-                          url: 'https://humanspeak.com',
-                          sameAs: [
-                              'https://github.com/humanspeak',
-                              npmUrl,
-                              ...(config.hideGithub ? [] : [repoUrl])
-                          ]
-                      },
-                      offers: {
-                          '@type': 'Offer',
-                          price: '0',
-                          priceCurrency: 'USD'
-                      },
-                      aggregateRating: {
-                          '@type': 'AggregateRating',
-                          ratingValue: '5',
-                          ratingCount: String(stars),
-                          bestRating: '5'
-                      }
-                  }) +
-                  '<' +
-                  '/script>'
+        emitSoftwareApp
+            ? serializeJsonLd({
+                  '@context': 'https://schema.org',
+                  '@type': 'SoftwareApplication',
+                  name: config.name,
+                  description: config.description,
+                  url: config.url,
+                  ...(config.hideNpm ? {} : { downloadUrl: npmUrl }),
+                  applicationCategory: 'DeveloperApplication',
+                  operatingSystem: 'Any',
+                  softwareRequirements: config.softwareRequirements ?? 'Svelte 5',
+                  ...(version ? { softwareVersion: version } : {}),
+                  license: 'https://opensource.org/licenses/MIT',
+                  keywords: config.keywords,
+                  // A private repo's URLs are 404s for visitors — omit them.
+                  ...(config.hideGithub
+                      ? {}
+                      : {
+                            codeRepository: repoUrl,
+                            releaseNotes: `${repoUrl}/releases`
+                        }),
+                  ...(config.programmingLanguages
+                      ? { programmingLanguage: config.programmingLanguages }
+                      : {}),
+                  author: createHumanspeakOrg({
+                      sameAs: [
+                          'https://github.com/humanspeak',
+                          ...(config.hideNpm ? [] : [npmUrl]),
+                          ...(config.hideGithub ? [] : [repoUrl])
+                      ]
+                  }),
+                  offers: {
+                      '@type': 'Offer',
+                      price: '0',
+                      priceCurrency: 'USD'
+                  },
+                  ...(typeof stars === 'number' && stars > 0
+                      ? {
+                            interactionStatistic: {
+                                '@type': 'InteractionCounter',
+                                interactionType: 'https://schema.org/LikeAction',
+                                userInteractionCount: stars,
+                                name: 'GitHub stars'
+                            }
+                        }
+                      : {})
+              })
             : null
     )
 </script>

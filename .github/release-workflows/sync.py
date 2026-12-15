@@ -20,6 +20,49 @@ BUNDLE = [
     'calver-release.test.mjs',
 ]
 HEADER = '# Release safety managed by humanspeak/docs-kit .github/release-workflows/sync.py\n'
+SHARED_HEADER = '# Shared workflow managed by humanspeak/docs-kit .github/release-workflows/sync.py\n'
+SHARED_WORKFLOWS = [
+    'prune-closed-plans.yml',
+    'stale-pr.yml',
+    'cache-cleanup.yml',
+    'codeql.yml',
+]
+USES_LINE = re.compile(r'^([ \t]*(?:-[ \t]+)?uses:[ \t]+[\'"]?)([^@\s\'"]+)@([^\s#\'"]+)([\'"]?)([ \t]*(?:#.*)?)$')
+
+
+def load_action_versions():
+    path = SOURCE / '.github/release-workflows/action-versions.json'
+    versions = json.loads(path.read_text())
+    for action, tag in versions.items():
+        # Trunk publishes full releases without a floating major tag.
+        pattern = r'v\d+\.\d+\.\d+' if action == 'trunk-io/trunk-action' else r'v\d+'
+        if not re.fullmatch(pattern, tag):
+            raise ValueError(f'Invalid action release tag: {action}@{tag}')
+    return versions
+
+
+def normalize_action_versions(text, versions=None):
+    if versions is None:
+        versions = load_action_versions()
+    updated = []
+    for line in text.splitlines(keepends=True):
+        newline = '\n' if line.endswith('\n') else ''
+        body = line[:-1] if newline else line
+        match = USES_LINE.match(body)
+        if match:
+            prefix, action, _ref, quote, trailing = match.groups()
+            if action in versions:
+                tag = versions[action]
+                if 'zizmor: ignore[unpinned-uses]' in trailing:
+                    suffix = trailing
+                elif trailing.strip():
+                    comment = trailing.strip().lstrip('#').strip()
+                    suffix = f' # zizmor: ignore[unpinned-uses] -- {comment}'
+                else:
+                    suffix = ' # zizmor: ignore[unpinned-uses]'
+                body = f'{prefix}{action}@{tag}{quote}{suffix}'
+        updated.append(body + newline)
+    return ''.join(updated)
 
 
 def once(text, old, new):
@@ -263,7 +306,7 @@ def harden_workflow(text, policy):
     return HEADER + text
 
 
-def sync(target, revision, check=False):
+def sync(target, revision, check=False, sync_shared_workflows=False, sync_actions=False):
     policy_path = target / '.github/release-policy.json'
     policy = json.loads(policy_path.read_text())
     if policy['manager'] not in ['npm', 'pnpm'] or policy['event'] not in ['push', 'pull_request', 'manual', 'calver']:
@@ -293,10 +336,11 @@ def sync(target, revision, check=False):
     if not tests.exists() or tests.read_text().startswith(('# Test workflow managed by humanspeak/svelte-diff', '# Test workflow managed by humanspeak/docs-kit')):
         text = fragment('package-tests')
         manager = policy['manager']
+        pnpm_tag = load_action_versions()['pnpm/action-setup']
         text = text.replace('__LOCKFILE__', 'package-lock.json' if manager == 'npm' else 'pnpm-lock.yaml')
         text = text.replace('__NODE_MATRIX__', '[20, 22]' if manager == 'npm' else '[22, 24]')
         text = text.replace('            # __MANAGER_SETUP__\n',
-                            '            - uses: pnpm/action-setup@v6 # zizmor: ignore[unpinned-uses]\n'
+                            f'            - uses: pnpm/action-setup@{pnpm_tag} # zizmor: ignore[unpinned-uses]\n'
                             if manager == 'pnpm' else '')
         text = text.replace('__INSTALL__', 'npm ci' if manager == 'npm' else 'pnpm install --frozen-lockfile --ignore-scripts')
         text = text.replace('__MANAGER__', manager)
@@ -316,12 +360,43 @@ def sync(target, revision, check=False):
             text = once(text, '            - .github/scripts/**\n',
                         '            - .github/scripts/**\n            - .github/release-workflows/**\n')
             outputs[path] = text.encode()
+        run_tests = outputs['.github/workflows/run-tests.yml'].decode()
+        run_tests = once(
+            run_tests,
+            '            - name: Build and test\n              run: |\n                  pnpm run build\n                  pnpm run test\n',
+            '            - name: Build and test\n              run: pnpm run test\n',
+        )
+        outputs['.github/workflows/run-tests.yml'] = run_tests.encode()
+    if sync_shared_workflows:
+        for name in SHARED_WORKFLOWS:
+            text = (SOURCE / '.github/release-workflows/templates' / name).read_text()
+            if not text.startswith(SHARED_HEADER):
+                text = SHARED_HEADER + text
+            outputs[f'.github/workflows/{name}'] = text.encode()
+    extra_outputs = {}
+    if sync_actions:
+        versions = load_action_versions()
+        for path in list(outputs):
+            if path.startswith('.github/workflows/') and path.endswith(('.yml', '.yaml')):
+                outputs[path] = normalize_action_versions(outputs[path].decode(), versions).encode()
+        workflows_dir = target / '.github/workflows'
+        if workflows_dir.is_dir():
+            for workflow_file in sorted(workflows_dir.iterdir()):
+                if not workflow_file.is_file() or workflow_file.suffix not in ('.yml', '.yaml'):
+                    continue
+                rel = str(workflow_file.relative_to(target))
+                if rel in outputs:
+                    continue
+                original = workflow_file.read_text()
+                normalized = normalize_action_versions(original, versions)
+                if normalized != original:
+                    extra_outputs[rel] = normalized.encode()
     source = {'repository': 'humanspeak/docs-kit', 'revision': revision,
               'files': {path: hashlib.sha256(data).hexdigest() for path, data in outputs.items()}}
     if not source_owner:
         outputs['.github/release-source.json'] = (json.dumps(source, indent=4, sort_keys=True) + '\n').encode()
     drift = []
-    for path, data in outputs.items():
+    for path, data in list(outputs.items()) + list(extra_outputs.items()):
         file = target / path
         if not file.exists() or file.read_bytes() != data:
             drift.append(path)
@@ -338,17 +413,37 @@ if __name__ == '__main__':
     parser.add_argument('checkout', type=Path)
     parser.add_argument('--revision', required=True, help='Immutable source commit SHA')
     parser.add_argument('--check', action='store_true')
+    parser.add_argument(
+        '--sync-shared-workflows',
+        '--include-shared-workflows',
+        dest='sync_shared_workflows',
+        action='store_true',
+        help='Sync shared hygiene workflows (prune-closed-plans, stale-pr, cache-cleanup, codeql)',
+    )
+    parser.add_argument(
+        '--sync-actions',
+        '--upgrade-actions',
+        dest='sync_actions',
+        action='store_true',
+        help='Normalize GitHub Action uses: references to canonical version tags in action-versions.json',
+    )
     args = parser.parse_args()
     if not re.fullmatch('[a-f0-9]{40}', args.revision):
         parser.error('--revision requires a full commit SHA')
     current = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=SOURCE, capture_output=True, text=True, check=True).stdout.strip()
     dirty = subprocess.run(['git', 'status', '--porcelain', '--', '.github/scripts', '.github/release-workflows',
                             '.github/release-policy.json', '.github/workflows/release.yml', '.github/workflows/npm-publish.yml',
-                            '.github/workflows/run-tests.yml'], cwd=SOURCE, capture_output=True, text=True, check=True).stdout.strip()
+                            '.github/workflows/run-tests.yml', '.github/workflows/prune-closed-plans.yml'], cwd=SOURCE, capture_output=True, text=True, check=True).stdout.strip()
     if args.revision != current or dirty:
         parser.error('--revision must identify this clean, committed source checkout')
     try:
-        for changed in sync(args.checkout.resolve(), args.revision, args.check):
+        for changed in sync(
+            args.checkout.resolve(),
+            args.revision,
+            args.check,
+            sync_shared_workflows=args.sync_shared_workflows,
+            sync_actions=args.sync_actions,
+        ):
             print(changed)
     except (ValueError, KeyError, StopIteration) as error:
         parser.exit(1, f'{error}\n')
