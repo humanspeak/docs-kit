@@ -339,7 +339,7 @@ Additional build scripts are exported at `@humanspeak/docs-kit/scripts/fetch-git
 `docs-kit` owns the shared release-safety helpers and hygiene workflows synced into Humanspeak consumer repositories. See [.github/release-workflows/README.md](.github/release-workflows/README.md) for the full sync and validation guide, including:
 
 - Syncing consumers against an immutable 40-character commit SHA via `python3 .github/release-workflows/sync.py <consumer-path> --revision <SHA> --sync-shared-workflows --sync-actions` (and `--check` for drift detection).
-- **Canonical version-tag policy** (`.github/release-workflows/action-versions.json`): every GitHub Action `uses:` reference uses a canonical major version tag (for example `@v6`, `@v2`) paired with `# zizmor: ignore[unpinned-uses]` — never a commit SHA.
+- **Canonical version-tag policy** (`.github/release-workflows/action-versions.json`): every GitHub Action `uses:` reference uses a canonical version tag (for example `@v6`, `@v2`) paired with `# zizmor: ignore[unpinned-uses]` — never a commit SHA. Use major tags except for Trunk, which publishes only full release tags.
 - **Shared hygiene workflows**, including `prune-closed-plans.yml`, which automatically queries the repository for a `skip-publish` label and attaches it to cleanup PRs whenever present so merging plan cleanup PRs never triggers a spurious release.
 
 ## Favicons and visible logos

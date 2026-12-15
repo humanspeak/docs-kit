@@ -22,7 +22,7 @@ python3 .github/release-workflows/sync.py /path/to/consumer --revision SOURCE_CO
 
 To also sync shared hygiene workflows (`prune-closed-plans.yml`, `stale-pr.yml`,
 `cache-cleanup.yml`, `codeql.yml`) and normalize GitHub Action `uses:` references
-to the canonical major version tags in `action-versions.json`:
+to the canonical version tags in `action-versions.json`:
 
 ```sh
 python3 .github/release-workflows/sync.py /path/to/consumer --revision SOURCE_COMMIT_SHA --sync-shared-workflows --sync-actions
@@ -51,13 +51,12 @@ Do not publish, merge, deploy, or dispatch a live release as part of syncing.
 `.github/release-workflows/action-versions.json` is the single source of truth
 for GitHub Action versions across `docs-kit` and its consumer repositories.
 
-- **Version-tag policy**: Every `uses:` reference MUST use a canonical major
-  version tag (for example `@v7`, `@v6`, `@v2`) — never a 40-character commit
-  SHA — paired with `# zizmor: ignore[unpinned-uses]` so `trunk check`
-  (`zizmor`) passes cleanly.
+- Use a full release tag for Trunk because it publishes no floating major tag.
+  Use major tags for all other actions. Pair each tag with
+  `# zizmor: ignore[unpinned-uses]` and avoid commit SHAs.
 - **`--sync-actions`** (alias `--upgrade-actions`): Normalizes any tracked
   `uses: <action>@<ref>` line across synced and existing consumer workflows
-  under `.github/workflows/*.{yml,yaml}` to the canonical major version tag in
+  under `.github/workflows/*.{yml,yaml}` to the canonical version tag in
   `action-versions.json`, preserving or adding `# zizmor: ignore[unpinned-uses]`.
 - **`--sync-shared-workflows`** (alias `--include-shared-workflows`): Installs
   and hash-tracks the shared hygiene templates from `templates/` into the
@@ -77,11 +76,11 @@ for GitHub Action versions across `docs-kit` and its consumer repositories.
     - `codeql.yml`: Weekly + push/PR CodeQL analysis (`javascript-typescript`)
       via `github/codeql-action/{init,analyze}@v4`.
 - `templates/trunk-check.yml` is provided as a minimal standalone baseline
-  using `trunk-io/trunk-action@v2`; existing consumers keep their local
+  using `trunk-io/trunk-action@v2.0.0`; existing consumers keep their local
   `trunk-check.{yml,yaml}` filename and receive version upgrades via
   `--sync-actions`.
 
-When bumping any GitHub Action major version in the future, update
+When bumping any GitHub Action version in the future, update
 `action-versions.json`, refresh templates, and re-run `sync.py` with
 `--sync-shared-workflows --sync-actions`.
 

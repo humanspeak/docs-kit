@@ -101,25 +101,25 @@
         }
     },
     "devDependencies": {
-        "@humanspeak/svelte-markdown": "^1.8.6",
-        "@humanspeak/svelte-motion": "^0.9.2",
-        "@lucide/svelte": "^1.17.0",
-        "@sentry/sveltekit": "^11.9.0",
-        "@sveltejs/adapter-auto": "^8.0.0",
-        "@sveltejs/kit": "^3.1.0",
-        "@sveltejs/package": "^3.0.1",
-        "@sveltejs/vite-plugin-svelte": "^7.1.2",
-        "@types/node": "^25.9.1",
+        "@humanspeak/svelte-markdown": "^1.9.5",
+        "@humanspeak/svelte-motion": "^0.9.4",
+        "@lucide/svelte": "^1.91.0",
+        "@sentry/sveltekit": "^11.27.0",
+        "@sveltejs/adapter-auto": "^8.0.1",
+        "@sveltejs/kit": "^3.5.2",
+        "@sveltejs/package": "^3.0.3",
+        "@sveltejs/vite-plugin-svelte": "^7.3.3",
+        "@types/node": "^25.9.13",
         "husky": "^9.1.7",
         "mode-watcher": "^1.1.0",
-        "prettier": "^3.8.3",
+        "prettier": "^3.10.2",
         "prettier-plugin-organize-imports": "^4.3.0",
-        "prettier-plugin-svelte": "^4.0.1",
-        "shiki": "^4.1.0",
-        "svelte": "^5.57.2",
-        "svelte-check": "^4.7.7",
+        "prettier-plugin-svelte": "^4.2.0",
+        "shiki": "^4.6.1",
+        "svelte": "^5.61.0",
+        "svelte-check": "^4.8.0",
         "typescript": "^6.0.3",
-        "vite": "^8.0.14"
+        "vite": "^8.4.2"
     },
     "packageManager": "pnpm@12.6.0",
     "volta": {
@@ -128,12 +128,12 @@
     "dependencies": {
         "@humanspeak/svelte-satori-fix": "^0.0.6",
         "@resvg/resvg-js": "^2.6.2",
-        "bits-ui": "^2.18.1",
+        "bits-ui": "^2.24.1",
         "clsx": "^2.1.1",
         "github-slugger": "^2.0.0",
         "runed": "^0.37.1",
         "satori": "^0.26.0",
         "satori-html": "^0.3.2",
-        "tailwind-merge": "^3.6.0"
+        "tailwind-merge": "^3.7.3"
     }
 }

@@ -34,8 +34,10 @@ def load_action_versions():
     path = SOURCE / '.github/release-workflows/action-versions.json'
     versions = json.loads(path.read_text())
     for action, tag in versions.items():
-        if not re.fullmatch(r'v\d+', tag):
-            raise ValueError(f'Action version must be a major tag (not SHA): {action}@{tag}')
+        # Trunk publishes full releases without a floating major tag.
+        pattern = r'v\d+\.\d+\.\d+' if action == 'trunk-io/trunk-action' else r'v\d+'
+        if not re.fullmatch(pattern, tag):
+            raise ValueError(f'Invalid action release tag: {action}@{tag}')
     return versions
 
 
@@ -423,7 +425,7 @@ if __name__ == '__main__':
         '--upgrade-actions',
         dest='sync_actions',
         action='store_true',
-        help='Normalize GitHub Action uses: references to canonical major version tags in action-versions.json',
+        help='Normalize GitHub Action uses: references to canonical version tags in action-versions.json',
     )
     args = parser.parse_args()
     if not re.fullmatch('[a-f0-9]{40}', args.revision):

@@ -227,7 +227,7 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(versions_path.exists(), 'Missing .github/release-workflows/action-versions.json')
         versions = json.loads(versions_path.read_text())
         for action, tag in versions.items():
-            self.assertRegex(tag, r'^v\d+$', f'Expected major version tag for {action}, got {tag}')
+            self.assertRegex(tag, r'^v\d+\.\d+\.\d+$' if action == 'trunk-io/trunk-action' else r'^v\d+$')
             self.assertNotRegex(tag, r'^[0-9a-f]{40}$', f'Commit SHA forbidden for {action}')
 
         workflow_files = sorted(
@@ -308,7 +308,7 @@ class SyncTests(unittest.TestCase):
 
             upgraded_trunk = (target / '.github/workflows/trunk-check.yaml').read_text()
             self.assertIn('actions/checkout@v7 # zizmor: ignore[unpinned-uses]', upgraded_trunk)
-            self.assertIn('trunk-io/trunk-action@v2 # zizmor: ignore[unpinned-uses]', upgraded_trunk)
+            self.assertIn('trunk-io/trunk-action@v2.0.0 # zizmor: ignore[unpinned-uses]', upgraded_trunk)
             self.assertNotIn('actions/checkout@v6', upgraded_trunk)
             self.assertNotIn('trunk-io/trunk-action@v1', upgraded_trunk)
             self.assertNotRegex(upgraded_trunk, r'uses: [^\s]+@[0-9a-f]{40}')
@@ -327,7 +327,7 @@ class SyncTests(unittest.TestCase):
 
             # Drift on an action version in a consumer workflow is detected.
             (target / '.github/workflows/trunk-check.yaml').write_text(
-                upgraded_trunk.replace('trunk-io/trunk-action@v2', 'trunk-io/trunk-action@v1')
+                upgraded_trunk.replace('trunk-io/trunk-action@v2.0.0', 'trunk-io/trunk-action@v1')
             )
             with self.assertRaisesRegex(ValueError, 'Release source drift'):
                 sync.sync(target, 'a' * 40, check=True, sync_shared_workflows=True, sync_actions=True)

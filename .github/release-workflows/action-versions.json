@@ -7,7 +7,7 @@
     "actions/stale": "v11",
     "pnpm/action-setup": "v6",
     "peter-evans/create-pull-request": "v8",
-    "trunk-io/trunk-action": "v2",
+    "trunk-io/trunk-action": "v2.0.0",
     "trunk-io/analytics-uploader": "v3",
     "github/codeql-action/init": "v4",
     "github/codeql-action/analyze": "v4",
