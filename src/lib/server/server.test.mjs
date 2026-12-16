@@ -56,7 +56,6 @@ test('fetchPackageStats uses HEAD for tarball, parses numeric content-length, an
                     { status: 200, headers: { 'content-type': 'application/json' } }
                 )
             }
-            assert.equal(init.method, 'HEAD')
             return new Response(null, {
                 status: 200,
                 headers: { 'content-length': 'not-a-number' }
@@ -203,4 +202,58 @@ test('createSitemapResponse escapes XML entities, excludes /social-cards, normal
         'https://docs.example.com/docs/z-last',
         'https://docs.example.com/examples/demo'
     ])
+})
+
+test('a range supplies the full size when HEAD omits it, and counts only direct dependencies', async (t) => {
+    const requests = []
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+        requests.push(init)
+        if (requests.length === 1)
+            return Response.json({
+                version: '2.4.2',
+                dependencies: { marked: '1', htmlparser2: '2' },
+                peerDependencies: { svelte: '5' },
+                devDependencies: { vite: '8' },
+                dist: { tarball: 'https://example.org/test.tgz' }
+            })
+        if (init.method === 'HEAD') return new Response(null)
+        return new Response('x', {
+            status: 206,
+            headers: { 'content-length': '1', 'content-range': 'bytes 0-0/226965' }
+        })
+    })
+    const result = await fetchPackageStats('test')
+    assert.equal(result.tarballBytes, 226965)
+    assert.equal(result.dependencyCount, 2)
+    assert.equal(requests[2].method, 'GET')
+    assert.equal(new Headers(requests[2].headers).get('range'), 'bytes=0-0')
+})
+
+test('invalid partial lengths use the short cache and recover on the next lookup', async (t) => {
+    let gets = 0
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+        if (url.endsWith('/latest'))
+            return Response.json({ dist: { tarball: 'https://example.org/test.tgz' } })
+        if (init.method === 'HEAD') return new Response(null, { status: 405 })
+        gets++
+        return gets === 1
+            ? new Response('x', {
+                  status: 206,
+                  headers: { 'content-length': '1', 'content-range': 'bytes 0-0/*' }
+              })
+            : new Response(null, { headers: { 'content-length': '456' } })
+    })
+    const load = createPackageStatsLoad({ pkg: { name: 'test', version: '1' } })
+    let cache
+    const event = {
+        setHeaders: (headers) => {
+            cache = headers['cache-control']
+        }
+    }
+    const first = await load(event)
+    assert.equal(first.packageStats.tarballBytes, null)
+    assert.equal(first.packageStats.dependencyCount, 0)
+    assert.equal(cache, 'public, max-age=60, s-maxage=60')
+    assert.equal((await load(event)).packageStats.tarballBytes, 456)
+    assert.equal(cache, 'public, max-age=3600, s-maxage=3600')
 })

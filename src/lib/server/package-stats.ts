@@ -2,7 +2,7 @@ import type { ServerLoadEvent } from '@sveltejs/kit'
 
 /**
  * Runtime package stats helper — fetches `{ name, version, tarballBytes,
- * unpackedBytes, updatedAt }` from the npm registry at request time, with
+ * unpackedBytes, dependencyCount, updatedAt }` from the npm registry at request time, with
  * an in-memory cache and HTTP `cache-control` headers so Cloudflare's
  * edge holds the response.
  *
@@ -40,6 +40,8 @@ export interface PackageStats {
     tarballBytes: number | null
     /** Unpacked install size in bytes. `null` when registry was unreachable. */
     unpackedBytes: number | null
+    /** Direct npm dependencies, excluding dev and peer dependencies. */
+    dependencyCount: number | null
     /** ISO timestamp of the last successful registry fetch. */
     updatedAt: string
 }
@@ -53,6 +55,7 @@ interface RegistryDist {
 interface RegistryVersionRecord {
     name?: string
     version?: string
+    dependencies?: Record<string, string>
     dist?: RegistryDist
 }
 
@@ -80,6 +83,41 @@ export interface FetchPackageStatsOptions {
 }
 
 /**
+ * Read the full archive length without downloading it. Some npm edges omit
+ * Content-Length on HEAD but return the total for a one-byte range.
+ *
+ * @param url Published tarball URL.
+ * @param timeoutMs Timeout per request.
+ * @returns The compressed size, or null if neither response establishes it.
+ */
+const tarballSize = async (url: string, timeoutMs: number): Promise<number | null> => {
+    for (const method of ['HEAD', 'GET']) {
+        let response: Response | undefined
+        try {
+            response = await fetchWithTimeout(url, timeoutMs, {
+                method,
+                headers: method === 'GET' ? { Range: 'bytes=0-0' } : undefined
+            })
+            const raw =
+                response.status === 206 && method === 'GET'
+                    ? /^bytes 0-0\/(\d+)$/i.exec(response.headers.get('content-range') ?? '')?.[1]
+                    : response.status === 200
+                      ? response.headers.get('content-length')
+                      : null
+            if (raw && /^\d+$/.test(raw)) {
+                const size = Number(raw)
+                if (Number.isSafeInteger(size) && size > 0) return size
+            }
+        } catch {
+            // Metadata is still useful if the archive is temporarily unavailable.
+        } finally {
+            await response?.body?.cancel().catch(() => {})
+        }
+    }
+    return null
+}
+
+/**
  * Hits the npm registry for `<name>@<versionOrTag>` and returns the
  * size metadata, or `null` on any error (network failure, 404, timeout,
  * malformed response). Safe to call from a Cloudflare Worker or any
@@ -91,6 +129,11 @@ export interface FetchPackageStatsOptions {
  * than whatever the consumer's local `package.json` happens to say.
  * The returned `version` field is always the *resolved* version from
  * the registry response, not the input argument.
+ *
+ * @param name npm package name.
+ * @param versionOrTag Version or distribution tag to resolve.
+ * @param opts Registry and timeout overrides.
+ * @returns Published statistics, or null if the registry request fails.
  */
 export const fetchPackageStats = async (
     name: string,
@@ -106,26 +149,12 @@ export const fetchPackageStats = async (
         const record = (await res.json()) as RegistryVersionRecord
         const resolvedVersion = record.version ?? versionOrTag
         const dist = record.dist
-        let tarballBytes: number | null = null
-        if (dist?.tarball) {
-            let head: Response | undefined
-            try {
-                head = await fetchWithTimeout(dist.tarball, timeoutMs, { method: 'HEAD' })
-                const len = head.headers.get('content-length')
-                if (head.ok && len !== null && len.trim() !== '') {
-                    const parsed = Number(len)
-                    tarballBytes = Number.isFinite(parsed) && parsed >= 0 ? parsed : null
-                }
-            } catch {
-                /* tarball HEAD is optional — fall back to null */
-            } finally {
-                await head?.body?.cancel().catch(() => {})
-            }
-        }
+        const tarballBytes = dist?.tarball ? await tarballSize(dist.tarball, timeoutMs) : null
         return {
             name,
             version: resolvedVersion,
             tarballBytes,
+            dependencyCount: Object.keys(record.dependencies ?? {}).length,
             unpackedBytes: dist?.unpackedSize ?? null,
             updatedAt: new Date().toISOString()
         }
@@ -142,7 +171,7 @@ export interface PackageStatsLoadOptions {
      * canonical displayed version is whatever `dist-tags.latest`
      * currently resolves to.
      */
-    pkg: { name: string; version: string }
+    pkg: { name: string; version: string; dependencies?: Record<string, string> }
     /**
      * Which dist-tag (or concrete version) to surface. Defaults to
      * `'latest'`, which is almost always what a public docs site
@@ -180,6 +209,9 @@ interface CacheEntry {
  * resolves `{ packageStats }` to PageData. Memoised per-worker-instance
  * for `ttlMs`, and sets HTTP cache-control headers matching the same TTL
  * so the edge can share one rendered HTML response across requests.
+ *
+ * @param opts Local package metadata and cache settings.
+ * @returns A request loader that shares concurrent registry lookups.
  */
 export const createPackageStatsLoad = (opts: PackageStatsLoadOptions) => {
     const ttlMs = opts.ttlMs ?? 60 * 60 * 1000
@@ -193,6 +225,7 @@ export const createPackageStatsLoad = (opts: PackageStatsLoadOptions) => {
     const fallback = (): PackageStats => ({
         name: opts.pkg.name,
         version: opts.pkg.version,
+        dependencyCount: Object.keys(opts.pkg.dependencies ?? {}).length,
         tarballBytes: opts.dev ? (opts.devFallback?.tarballBytes ?? null) : null,
         unpackedBytes: opts.dev ? (opts.devFallback?.unpackedBytes ?? null) : null,
         updatedAt: new Date(0).toISOString()
@@ -216,7 +249,7 @@ export const createPackageStatsLoad = (opts: PackageStatsLoadOptions) => {
         }
 
         const fresh = await inFlight
-        if (fresh !== null) {
+        if (fresh !== null && fresh.tarballBytes !== null) {
             memo = { fetchedAt: Date.now(), data: fresh }
             event.setHeaders({
                 'cache-control': `public, max-age=${maxAgeSec}, s-maxage=${maxAgeSec}`
@@ -227,6 +260,6 @@ export const createPackageStatsLoad = (opts: PackageStatsLoadOptions) => {
         event.setHeaders({
             'cache-control': `public, max-age=${fallbackMaxAgeSec}, s-maxage=${fallbackMaxAgeSec}`
         })
-        return { packageStats: fallback() }
+        return { packageStats: fresh ?? fallback() }
     }
 }
