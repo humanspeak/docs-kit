@@ -32,7 +32,6 @@ export { default as SeoH1 } from './components/SeoH1.svelte'
 export { default as SeoHead } from './components/SeoHead.svelte'
 export { default as SidebarV2 } from './components/SidebarV2.svelte'
 export { default as TableOfContentsV2 } from './components/TableOfContentsV2.svelte'
-export { default as ThemeToggle } from './components/ThemeToggle.svelte'
 export { default as ThemeToggleV2 } from './components/ThemeToggleV2.svelte'
 
 // Icons (brand icons only — use @lucide/svelte for UI icons)
@@ -74,7 +73,6 @@ export { extractHeadings, type TocHeading } from './utils/headings.js'
 export { createHumanspeakOrg, escapeHtml, serializeJsonLd } from './utils/json-ld.js'
 export { keepsCase } from './utils/keep-case.js'
 export { getDocsTitleByPath, isActivePath } from './utils/nav.js'
-export { cn } from './utils/shadcn.js'
 
 // Contexts
 export {
