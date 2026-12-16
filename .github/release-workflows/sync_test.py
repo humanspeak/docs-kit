@@ -368,6 +368,12 @@ class SyncTests(unittest.TestCase):
         self.assertNotRegex(normalized, r'uses: [^\s]+@[0-9a-f]{40}')
         self.assertEqual(sync.normalize_action_versions(normalized), normalized)
 
+    def test_codeql_template_declares_required_permissions(self):
+        codeql = (sync.SOURCE / '.github/release-workflows/templates/codeql.yml').read_text()
+        self.assertIn('actions: read', codeql)
+        self.assertIn('contents: read', codeql)
+        self.assertIn('security-events: write', codeql)
+
     def test_docs_kit_self_sync_has_zero_drift(self):
         self.assertEqual(sync.sync(sync.SOURCE, 'a' * 40, check=True), [])
 

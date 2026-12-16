@@ -128,12 +128,9 @@
     "dependencies": {
         "@humanspeak/svelte-satori-fix": "^0.0.6",
         "@resvg/resvg-js": "^2.6.2",
-        "bits-ui": "^2.24.1",
-        "clsx": "^2.1.1",
         "github-slugger": "^2.0.0",
         "runed": "^0.37.1",
         "satori": "^0.26.0",
-        "satori-html": "^0.3.2",
-        "tailwind-merge": "^3.7.3"
+        "satori-html": "^0.3.2"
     }
 }
